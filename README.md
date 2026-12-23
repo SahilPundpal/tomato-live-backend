@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application provides liveness, dependency readiness and JSON errors. Prisma 7 and PostgreSQL define the initial relational schema, and Redis connectivity is available. Authentication, order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the data model and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profile retrieval, role checks, liveness and dependency readiness. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authentication flow, data model and transaction boundaries.
 
 ## Getting started
 
@@ -11,6 +11,12 @@ Use Node.js 22.18.0 and npm 10.9.3 to match the development environment. For loc
 Run `npm run db:generate` after installation and after editing the schema. The ESM TypeScript client is generated into `src/generated/prisma/` and ignored by Git. Generation and validation require no database credentials. The build also generates the client before compiling.
 
 For a fresh checkout, copy `.env.example` to `.env` once. In PowerShell use `Copy-Item .env.example .env` only if the file is absent. Choose two different URL-safe local passwords and replace each placeholder in both its password field and the corresponding URL. Keep this ignored file private. The PostgreSQL image initializes passwords only when the volume is empty.
+
+On a fresh copy of the template, generate a local signing key with the following command. It fills only an empty `JWT_SECRET=` line and prints no key. Skip this step if you already have a key.
+
+```sh
+node -e "const fs=require('node:fs'), s=fs.readFileSync('.env','utf8'); if (/^JWT_SECRET=$/m.test(s)) fs.writeFileSync('.env',s.replace(/^JWT_SECRET=$/m,'JWT_SECRET='+require('node:crypto').randomBytes(32).toString('hex')))"
+```
 
 ```sh
 docker compose config --quiet
@@ -43,6 +49,7 @@ Each service has its own named volume and health check. Redis uses append-only p
 - Development and production require `DATABASE_URL` and `REDIS_URL`. Use `postgres://` or `postgresql://` with a database name. For Neon use `sslmode=require` or `sslmode=verify-full` for verified TLS. The optional `channel_binding=require` enables channel binding support. Redis accepts `redis://` or `rediss://` for TLS and an optional numeric database index.
 - Compose reads `POSTGRES_PASSWORD` and `TEST_POSTGRES_PASSWORD` from the local file. These initialize separate local users. Neither Compose password is needed by the deployed app.
 - Test mode requires `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The production app does not need test settings.
+- HTTP startup requires `JWT_SECRET`, exactly 32 cryptographically random bytes encoded as 64 hexadecimal characters. Supply a separate key for each deployment. `JWT_EXPIRES_IN` defaults to `24h` and accepts a positive integer followed by `s`, `m`, `h` or `d` up to seven days. Tests use ephemeral keys. Prisma commands require no JWT settings.
 
 Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
 
@@ -95,7 +102,99 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs and any custom `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+Authentication tests create uniquely named accounts and remove only their own profiles and users. For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+
+## Authentication
+
+Send POST bodies as `application/json`. Replace the example placeholders locally. Keep passwords, signing keys and bearer tokens out of logs and source control.
+
+### Register a customer
+
+`POST /api/auth/register` accepts only the following three fields. Names are trimmed and limited to 100 characters. Emails are trimmed, lowercased and limited to 254 characters. Passwords must contain 8–128 Unicode code points with at least one non-whitespace character. Spaces are preserved.
+
+```json
+{
+  "name": "Example Customer",
+  "email": "customer@example.com",
+  "password": "<your chosen password>"
+}
+```
+
+Registration returns HTTP 201 with the public user. The server always assigns `CUSTOMER`. Submitting a role, profile ID, password hash, activity flag or any other extra field returns HTTP 400.
+
+```json
+{
+  "user": {
+    "id": "<user UUID>",
+    "name": "Example Customer",
+    "email": "customer@example.com",
+    "role": "CUSTOMER"
+  }
+}
+```
+
+### Log in
+
+`POST /api/auth/login` accepts only email and password.
+
+```json
+{
+  "email": "customer@example.com",
+  "password": "<your chosen password>"
+}
+```
+
+HTTP 200 includes a signed access token and the public user.
+
+```json
+{
+  "token": "<access token>",
+  "user": {
+    "id": "<user UUID>",
+    "name": "Example Customer",
+    "email": "customer@example.com",
+    "role": "CUSTOMER"
+  }
+}
+```
+
+### Retrieve the current identity
+
+```http
+GET /api/auth/me
+Authorization: Bearer <access token>
+```
+
+HTTP 200 has the same `user` envelope as registration. It reflects current database values. A rider or restaurant may also have a separate profile ID.
+
+| Role         | Identity                                                                              |
+| ------------ | ------------------------------------------------------------------------------------- |
+| `CUSTOMER`   | Registered customer. The user UUID identifies the customer.                           |
+| `RIDER`      | Provisioned rider. The response includes `riderId` when linked.                       |
+| `RESTAURANT` | Provisioned restaurant operator. The response includes `restaurantId` when linked.    |
+| `ADMIN`      | Provisioned administrator. Access must be explicitly granted on each protected route. |
+
+Active accounts of all four roles can log in with valid password credentials. Accounts without a password hash cannot log in. A trusted service can explicitly issue a token for such accounts. No public privileged registration or evaluation endpoint is provided.
+
+### Authentication errors
+
+```json
+{
+  "error": {
+    "code": "INVALID_CREDENTIALS",
+    "message": "Invalid email or password."
+  }
+}
+```
+
+| HTTP | Code                   | Meaning                                                              |
+| ---- | ---------------------- | -------------------------------------------------------------------- |
+| 400  | `VALIDATION_ERROR`     | Missing, invalid or unexpected input                                 |
+| 401  | `INVALID_CREDENTIALS`  | Login failed, including inactive and non-login accounts              |
+| 401  | `UNAUTHORIZED`         | Missing or invalid token, inactive or deleted user, or outdated role |
+| 403  | `FORBIDDEN`            | The authenticated role is outside the route's allowlist              |
+| 409  | `EMAIL_ALREADY_EXISTS` | The normalized email is already registered                           |
+| 500  | `INTERNAL_ERROR`       | Unexpected application or database error                             |
 
 ## Health and readiness
 
@@ -140,9 +239,19 @@ src/
     prisma.ts                Prisma Client using the shared pool
     redis.ts                 Redis connection and recovery
   middleware/
+    authenticate.ts          Bearer token and current account validation
+    requireRole.ts           Explicit role allowlists
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
+  modules/auth/              Routes, controllers, validation and persistence
+  types/express.d.ts         Typed request identity
+  utils/                     Password, JWT and public error utilities
 tests/
+  unit/                      Password and JWT checks with ephemeral keys
+  infra/auth.fixtures.ts     Isolated test identities and cleanup
+  infra/register.test.ts     Registration and duplicate races
+  infra/login.test.ts        Login and current profile
+  infra/authorization.test.ts Test-only protected routes
   config/env.test.ts         Environment and isolation tests
   config/migrations.test.ts  Migration target guards
   infra/services.test.ts     Dedicated local service tests
@@ -164,3 +273,4 @@ tsconfig.build.json          Application-only build
 - Codex assisted with initial project scaffolding, configuration, Express middleware, integration tests, documentation, and verification.
 - Codex assisted with Compose setup, environment validation, service connections, test isolation, readiness, shutdown handling, infrastructure tests and local verification.
 - Codex assisted with Prisma integration, schema design, SQL constraints and migration review, local migration execution, persistence tests and architecture documentation.
+- Codex assisted with test-first authentication development, Argon2id and JWT configuration, customer registration, login, profile retrieval, role checks, documentation and local verification.

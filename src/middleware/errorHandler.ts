@@ -1,4 +1,5 @@
 import type { ErrorRequestHandler } from 'express';
+import { ApiError } from '../utils/apiError.js';
 
 export const errorHandler: ErrorRequestHandler = (
   err: unknown,
@@ -8,6 +9,14 @@ export const errorHandler: ErrorRequestHandler = (
 ) => {
   if (res.headersSent) {
     next(err);
+    return;
+  }
+
+  if (err instanceof ApiError) {
+    if (err.code === 'UNAUTHORIZED') res.set('WWW-Authenticate', 'Bearer');
+    res
+      .status(err.status)
+      .json({ error: { code: err.code, message: err.message } });
     return;
   }
 

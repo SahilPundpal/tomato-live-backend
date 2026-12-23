@@ -1,12 +1,17 @@
 import { createApp } from './app.js';
 import { createDatabase } from './config/database.js';
-import { parseEnv } from './config/env.js';
+import { parseEnv, parseJwtEnv } from './config/env.js';
 import { createRedis } from './config/redis.js';
 
 const env = parseEnv(process.env);
+const jwt = parseJwtEnv(process.env);
 const database = createDatabase(env.DATABASE_URL);
 const redis = createRedis(env.REDIS_URL);
-const app = createApp({ postgres: database.check, redis: redis.check });
+const app = createApp({
+  postgres: database.check,
+  redis: redis.check,
+  auth: { prisma: database.prisma, jwt },
+});
 
 // Listen without waiting for dependencies. The pool connects on demand and
 // ioredis keeps retrying in the background after a failed first attempt.

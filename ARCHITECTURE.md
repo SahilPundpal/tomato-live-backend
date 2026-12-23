@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. The current implementation includes the database schema, connectivity and migration tooling. Business endpoints, authentication, queue workers, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Customer registration, password login and current profile retrieval use the shared database module. Order endpoints, queue workers, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -11,6 +11,8 @@ flowchart LR
     App --> Ready[Readiness]
     Ready --> Pool[Shared pg.Pool]
     Ready --> Redis[(Redis)]
+    App --> Auth[Authentication]
+    Auth --> Prisma
     Prisma[Prisma Client] --> Adapter[PrismaPg]
     Adapter --> Pool
     Pool --> DB[(PostgreSQL)]
@@ -21,6 +23,35 @@ The server validates configuration before listening. Importing the Express app o
 A one-second limit on every query would also affect future transactions. Only the readiness query retains that client limit. Each readiness probe has a 2.5-second overall deadline, including pool wait. A probe deadline bounds the HTTP response and does not cancel underlying work. Pool acquisition allows three seconds and PostgreSQL statements have a ten-second limit. Prisma interactive transactions have a three-second maximum wait and a ten-second timeout. Tune these limits and the aggregate pool size against deployment connection budgets and measured latency before scaling.
 
 PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis currently provides connectivity and persistence checks. Future Redis GEO data will hold frequent rider positions, and future queue clients will use separate connections as needed. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
+
+## Authentication and authorization
+
+Startup validates the JWT settings before creating service connections. The application factory accepts the server's Prisma Client and decoded signing key. Health-only tests omit these dependencies. Importing the app never creates a database client. Prisma CLI commands use separate infrastructure validation.
+
+### Registration and login
+
+1. The auth router selects a controller. Strict Zod schemas reject extra fields, normalize names and email, and preserve the submitted password exactly.
+2. Registration hashes the password asynchronously, supplies the CUSTOMER role explicitly and selects only public fields. The unique database email index resolves concurrent attempts. Only Prisma P2002 failures identifying that index or the email field produce HTTP 409.
+3. Login fetches the password hash and activity flag alongside the public fields. A successful verification on an active account issues a JWT. Passwords and hashes are excluded from the response and the token.
+4. The centralized error handler maps known failures to fixed public messages. Unexpected database errors produce a generic HTTP 500. Authentication responses use `Cache-Control: no-store`.
+
+Argon2id uses an automatically generated salt per hash, 32 MiB of memory, three passes and one lane. This keeps per-operation memory bounded while exceeding the 19 MiB, two-pass baseline in the [OWASP password storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id). Hashing runs asynchronously. Concurrent attempts still consume memory and worker capacity. Benchmark on deployment hardware before tuning.
+
+Unknown emails and null-hash accounts perform one full Argon2id hash and discard it. Inactive accounts with credentials still perform password verification. These paths use the same 401 message as a wrong password. This limits obvious timing differences without guaranteeing identical response times. The required duplicate-registration conflict can reveal that an email is already registered.
+
+### Signed identity
+
+`issueToken` signs with HS256 using 32 random bytes supplied as hex. The subject is the User UUID. The other claims are the Prisma role, issued-at and expiration timestamps, issuer `tomato-live-backend` and audience `tomato-live-api`. The default lifetime is 24 hours. Only HS256 is accepted. The verifier checks the signature and registered claims with jose, then validates the UUID, role, timestamps and expected claim shapes before using the identity.
+
+`authenticate` reads the Bearer header, verifies the token and fetches the current user by subject. A missing or inactive user or changed role invalidates access immediately. The lookup selects profile IDs and activity only for the relevant role and excludes password hashes. The extra database read allows account changes to take effect during the token lifetime. Database outages remain server errors.
+
+Evaluation actors may have a null password hash because they have no interactive credential. A trusted future evaluation service can call the same token issuer after provisioning them. Password login still fails for these accounts. No evaluation API or refresh flow exists yet. Protect tokens in transit with HTTPS and keep signing keys separate by environment. Replacing the single key invalidates outstanding tokens. There is no individual token revocation list or rate limiter at this stage.
+
+### Role and ownership
+
+`requireRole` checks only the authenticated identity. An absent identity yields 401. An authenticated role outside the explicit allowlist yields 403, including ADMIN unless listed. Tests exercise the combinations on a separate Express instance.
+
+Resource authorization belongs to future business routes. For an order, compare the customer's User UUID with `customerId`. For rider and restaurant operations, require a linked, active profile and compare `riderId` or `restaurantId` with the resource. These profile IDs differ from the User UUID in `sub`. The request identity carries `riderIsActive` or `restaurantIsActive` internally so account activity and profile eligibility remain separate. Profile retrieval exposes the relevant ID only.
 
 ## Relationships
 
@@ -50,20 +81,20 @@ erDiagram
 
 All models use database-generated UUIDs and timezone-aware timestamps with millisecond precision. Prisma maps camelCase fields to snake_case columns. Prisma maintains `updatedAt` on mutable records. Direct SQL updates must set that timestamp themselves. Foreign keys restrict deletion of referenced records. Prefer deactivation for users, riders and restaurants with history.
 
-| Model              | Responsibility and database rules                                                                                                                                                                               |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| User               | Unique trimmed lowercase email, role and active flag. Future login accounts store only password hashes. A generated evaluation identity can use a unique email with a null hash. Login must reject null hashes. |
-| Restaurant         | One profile per user with pickup coordinates. Latitude is within ±90 and longitude within ±180, stored to six decimal places.                                                                                   |
-| Rider              | One profile per user. Positive capacity defaults to two. Active and reserved counts start at zero and must remain nonnegative with their sum at most capacity.                                                  |
-| Order              | Customer, restaurant, destination, total, lifecycle timestamps and cancellation details. Starts PLACED with payment PENDING. Delivery coordinate bounds match pickup bounds.                                    |
-| OrderItem          | A snapshot of name, integer quantity and unit price. Line totals are calculated from the snapshot.                                                                                                              |
-| PaymentEvent       | Unique provider event string, associated order, event type, amount and optional processing timestamp. No signatures, secrets or raw payment payloads.                                                           |
-| RiderOffer         | One attempt per row. Expiry must follow the offer time. Separate partial unique indexes limit PENDING and ACCEPTED rows to one each per order. Expired and rejected attempts remain available.                  |
-| Assignment         | Unique order and unique offer, with completion time for history. A composite foreign key binds the offer ID, order ID and rider ID to a single offer.                                                           |
-| OrderStatusHistory | Previous and resulting status, timestamp and optional actor. Initial placement has no previous status. System actions may omit the actor.                                                                       |
-| IdempotencyRecord  | A customer-scoped key of up to 128 characters, request digest up to 64 characters and the resulting order. A composite foreign key enforces customer ownership.                                                 |
-| DispatchOutbox     | A UUID per event, attempt count, schedule, lease, processing time and optional bounded error summary. Attempts cannot be negative. Only PROCESSING rows have a lease, and every PROCESSING row requires one.    |
-| SupportLog         | Intent, optional delay classification and AI or fallback source. The order and customer must match. Raw conversations are omitted.                                                                              |
+| Model              | Responsibility and database rules                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| User               | Unique trimmed lowercase email, role and active flag. Login accounts store Argon2id hashes. A generated evaluation identity can use a unique email with a null hash. Login rejects null hashes.              |
+| Restaurant         | One profile per user with pickup coordinates. Latitude is within ±90 and longitude within ±180, stored to six decimal places.                                                                                |
+| Rider              | One profile per user. Positive capacity defaults to two. Active and reserved counts start at zero and must remain nonnegative with their sum at most capacity.                                               |
+| Order              | Customer, restaurant, destination, total, lifecycle timestamps and cancellation details. Starts PLACED with payment PENDING. Delivery coordinate bounds match pickup bounds.                                 |
+| OrderItem          | A snapshot of name, integer quantity and unit price. Line totals are calculated from the snapshot.                                                                                                           |
+| PaymentEvent       | Unique provider event string, associated order, event type, amount and optional processing timestamp. No signatures, secrets or raw payment payloads.                                                        |
+| RiderOffer         | One attempt per row. Expiry must follow the offer time. Separate partial unique indexes limit PENDING and ACCEPTED rows to one each per order. Expired and rejected attempts remain available.               |
+| Assignment         | Unique order and unique offer, with completion time for history. A composite foreign key binds the offer ID, order ID and rider ID to a single offer.                                                        |
+| OrderStatusHistory | Previous and resulting status, timestamp and optional actor. Initial placement has no previous status. System actions may omit the actor.                                                                    |
+| IdempotencyRecord  | A customer-scoped key of up to 128 characters, request digest up to 64 characters and the resulting order. A composite foreign key enforces customer ownership.                                              |
+| DispatchOutbox     | A UUID per event, attempt count, schedule, lease, processing time and optional bounded error summary. Attempts cannot be negative. Only PROCESSING rows have a lease, and every PROCESSING row requires one. |
+| SupportLog         | Intent, optional delay classification and AI or fallback source. The order and customer must match. Raw conversations are omitted.                                                                           |
 
 The unique pairs on orders and triples on offers provide the exact keys PostgreSQL requires for composite references. Prisma exposes `RiderOffer.assignments` as a list for the composite relation. The unique assignment offer ID limits it to zero or one row without another redundant unique index. A rider can have multiple assignments. There is no second rider field on Order.
 

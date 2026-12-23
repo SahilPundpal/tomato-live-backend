@@ -73,6 +73,8 @@ const testServices = services.partial().extend({
 });
 
 const hints: Record<string, string> = {
+  JWT_SECRET: 'use 32 random bytes encoded as 64 hexadecimal characters',
+  JWT_EXPIRES_IN: 'use a positive duration up to 7 days, such as 30m or 24h',
   NODE_ENV: 'use development, test or production',
   PORT: 'use an integer from 1 to 65535',
   DATABASE_URL:
@@ -80,6 +82,35 @@ const hints: Record<string, string> = {
   REDIS_URL:
     'provide a redis:// or rediss:// URL with an optional numeric database',
 };
+
+const seconds: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+const jwtSettings = z.object({
+  JWT_SECRET: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/i)
+    .transform((value) => Buffer.from(value, 'hex')),
+  JWT_EXPIRES_IN: z
+    .string()
+    .regex(/^[1-9]\d{0,5}[smhd]$/)
+    .default('24h')
+    .transform(
+      (value) => Number(value.slice(0, -1)) * (seconds[value.slice(-1)] ?? 0),
+    )
+    .pipe(
+      z
+        .int()
+        .min(1)
+        .max(7 * 86400),
+    ),
+});
+
+// Only HTTP server startup needs a signing key. Migration tooling calls parseEnv alone.
+export function parseJwtEnv(input: NodeJS.ProcessEnv) {
+  const { JWT_SECRET, JWT_EXPIRES_IN } = validate(jwtSettings, input);
+  return { secret: JWT_SECRET, expiresInSeconds: JWT_EXPIRES_IN };
+}
+
+export type JwtConfig = ReturnType<typeof parseJwtEnv>;
 
 function validate<T>(schema: z.ZodType<T>, input: NodeJS.ProcessEnv): T {
   const result = schema.safeParse(input);
