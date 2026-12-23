@@ -4,7 +4,7 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  globalIgnores(['dist/', 'coverage/', '.npm-cache/']),
+  globalIgnores(['dist/', 'coverage/', '.npm-cache/', 'src/generated/prisma/']),
   {
     files: ['**/*.{js,ts}'],
     extends: [js.configs.recommended],

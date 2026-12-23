@@ -1,0 +1,114 @@
+# Tomato Live architecture
+
+## Current runtime
+
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. The current implementation includes the database schema, connectivity and migration tooling. Business endpoints, authentication, queue workers, live tracking and AI integrations are future work.
+
+```mermaid
+flowchart LR
+    HTTP[HTTP requests] --> App[Express]
+    App --> Health[Liveness]
+    App --> Ready[Readiness]
+    Ready --> Pool[Shared pg.Pool]
+    Ready --> Redis[(Redis)]
+    Prisma[Prisma Client] --> Adapter[PrismaPg]
+    Adapter --> Pool
+    Pool --> DB[(PostgreSQL)]
+```
+
+The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. Shutdown drains HTTP, disconnects Prisma and ends the pool once in a `finally` block. Redis closes in parallel. A ten-second shutdown deadline bounds cleanup.
+
+A one-second limit on every query would also affect future transactions. Only the readiness query retains that client limit. Each readiness probe has a 2.5-second overall deadline, including pool wait. A probe deadline bounds the HTTP response and does not cancel underlying work. Pool acquisition allows three seconds and PostgreSQL statements have a ten-second limit. Prisma interactive transactions have a three-second maximum wait and a ten-second timeout. Tune these limits and the aggregate pool size against deployment connection budgets and measured latency before scaling.
+
+PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis currently provides connectivity and persistence checks. Future Redis GEO data will hold frequent rider positions, and future queue clients will use separate connections as needed. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
+
+## Relationships
+
+The diagram shows database cardinality. A customer is a User acting in the customer role. The two customer-scoped records reference their customer through the order.
+
+```mermaid
+erDiagram
+    User ||--o| Restaurant : owns
+    User ||--o| Rider : has
+    User ||--o{ Order : places
+    Restaurant ||--o{ Order : receives
+    Order ||--o{ OrderItem : contains
+    Order ||--o{ PaymentEvent : records
+    Order ||--o{ RiderOffer : generates
+    Rider ||--o{ RiderOffer : receives
+    RiderOffer ||--o| Assignment : confirms
+    Order ||--o| Assignment : has
+    Rider ||--o{ Assignment : handles
+    Order ||--o{ OrderStatusHistory : tracks
+    User o|--o{ OrderStatusHistory : changes
+    Order ||--o{ IdempotencyRecord : identifies
+    Order ||--o{ DispatchOutbox : emits
+    Order ||--o{ SupportLog : classifies
+```
+
+### Data and guarantees
+
+All models use database-generated UUIDs and timezone-aware timestamps with millisecond precision. Prisma maps camelCase fields to snake_case columns. Prisma maintains `updatedAt` on mutable records. Direct SQL updates must set that timestamp themselves. Foreign keys restrict deletion of referenced records. Prefer deactivation for users, riders and restaurants with history.
+
+| Model              | Responsibility and database rules                                                                                                                                                                               |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| User               | Unique trimmed lowercase email, role and active flag. Future login accounts store only password hashes. A generated evaluation identity can use a unique email with a null hash. Login must reject null hashes. |
+| Restaurant         | One profile per user with pickup coordinates. Latitude is within ±90 and longitude within ±180, stored to six decimal places.                                                                                   |
+| Rider              | One profile per user. Positive capacity defaults to two. Active and reserved counts start at zero and must remain nonnegative with their sum at most capacity.                                                  |
+| Order              | Customer, restaurant, destination, total, lifecycle timestamps and cancellation details. Starts PLACED with payment PENDING. Delivery coordinate bounds match pickup bounds.                                    |
+| OrderItem          | A snapshot of name, integer quantity and unit price. Line totals are calculated from the snapshot.                                                                                                              |
+| PaymentEvent       | Unique provider event string, associated order, event type, amount and optional processing timestamp. No signatures, secrets or raw payment payloads.                                                           |
+| RiderOffer         | One attempt per row. Expiry must follow the offer time. Separate partial unique indexes limit PENDING and ACCEPTED rows to one each per order. Expired and rejected attempts remain available.                  |
+| Assignment         | Unique order and unique offer, with completion time for history. A composite foreign key binds the offer ID, order ID and rider ID to a single offer.                                                           |
+| OrderStatusHistory | Previous and resulting status, timestamp and optional actor. Initial placement has no previous status. System actions may omit the actor.                                                                       |
+| IdempotencyRecord  | A customer-scoped key of up to 128 characters, request digest up to 64 characters and the resulting order. A composite foreign key enforces customer ownership.                                                 |
+| DispatchOutbox     | A UUID per event, attempt count, schedule, lease, processing time and optional bounded error summary. Attempts cannot be negative. Only PROCESSING rows have a lease, and every PROCESSING row requires one.    |
+| SupportLog         | Intent, optional delay classification and AI or fallback source. The order and customer must match. Raw conversations are omitted.                                                                              |
+
+The unique pairs on orders and triples on offers provide the exact keys PostgreSQL requires for composite references. Prisma exposes `RiderOffer.assignments` as a list for the composite relation. The unique assignment offer ID limits it to zero or one row without another redundant unique index. A rider can have multiple assignments. There is no second rider field on Order.
+
+### Money and input boundaries
+
+Order totals and payment amounts use `numeric(12,2)`. Unit prices use `numeric(9,2)`. Monetary checks reject negative amounts and PostgreSQL numeric NaN. A quantity of 1 through 999 keeps a single maximum-priced line within total precision. Multiple lines can still overflow. Future APIs must reject excess decimal places before PostgreSQL can round them, validate integer quantities and price limits, compute totals using decimal arithmetic, and cap the sum at 9,999,999,999.99. The order serializer must expose `id`, `status` and `total` with an explicit decimal representation.
+
+The application must normalize and validate email, enforce role and profile compatibility, authorize actors, validate lifecycle transitions and write status history in the same transaction. A foreign key verifies a user exists but cannot establish the user's role. Payment processing must verify the provider signature and replay window before recording the event and applying its effect in one transaction.
+
+### Important indexes
+
+- Orders support customer timelines and restaurant queues filtered by status. A partial index on ready time and ID narrows dispatch candidates to READY orders. Future selection must exclude already assigned orders.
+- Offers support order history, rider inboxes by status and expiry, and a partial expiry scan for pending attempts. Expiration requires a status update. No index predicate depends on the current clock.
+- Assignments use rider and completion time for active lookups. Unique order and offer indexes prevent duplicate confirmations.
+- Order items, payment events and history support order lookups. History and payment indexes include creation time. Support logs index delay reason and time.
+- Partial indexes cover due pending outbox events and expired processing leases. Event IDs provide deterministic tie breakers for scheduling.
+
+## Planned transactions
+
+These are design requirements for future services. The database enforces the row-level and uniqueness rules above. It does not execute these workflows.
+
+### Idempotent order creation
+
+Normalize the request and compute a stable request digest. In a single transaction create the order, items, initial history and idempotency record. On a competing customer/key uniqueness conflict, roll back the entire losing transaction before reading the winner. Return its order for an identical digest or report a conflict for different input. Different customers may use the same key. No raw request body is needed.
+
+### Outbox and dispatch recovery
+
+1. When an order becomes READY, write its status, history and outbox event atomically.
+2. Claim due pending rows or expired processing leases in a short transaction using row locks and `SKIP LOCKED`. Increment attempts and set a lease expiry. Commit before calling the queue.
+3. Use the event UUID as the stable job identity across retries. Each legitimate redispatch creates a new event UUID for the same order. A worker must recheck durable state because a crash after publishing can deliver a job twice.
+4. Complete the claim conditionally on its attempt and lease so a stale worker cannot overwrite a newer claim. Clear the lease, set the processing timestamp on success, or schedule a retry with backoff. Store only a short sanitized error code or summary. Mark exhausted retries FAILED for review.
+
+### Reservation and acceptance
+
+Use a consistent locking order for the order, rider and offer rows in all competing transactions. Recheck eligibility after locks are acquired.
+
+1. Confirm that the order is still eligible and unassigned. Reserve capacity only if active plus reserved is below capacity. Increment the reservation counter and insert the pending offer together, using a 30-second window.
+2. Accept only a pending offer owned by the authenticated rider before its deadline. Check the current database clock after locking, the reservation, rider availability, capacity and absence of another assignment. Mark the offer accepted, create the matching assignment and convert one reservation to one active slot atomically.
+3. Expiry, rejection and cancellation must conditionally change a still-pending offer and release its reservation exactly once. Post-assignment cancellation or delivery must complete the assignment and release the active slot in the same transaction as the order change.
+4. Two active deliveries can share one rider within capacity. Route compatibility and batching policy remain application decisions.
+
+Counter checks protect the numeric bounds. They cannot reconcile counters with rows in other tables. The offer indexes alone permit one pending and one accepted row simultaneously. Future dispatch must check the assignment and order state before creating another offer. These guarantees require transactional services and later race tests.
+
+## Migration and dependency decisions
+
+The npm migration scripts select a verified local Compose database. SQL diffs are proposals for review. Preserve custom checks and partial indexes when changing the schema, and add new migration files for subsequent changes. Test fixtures use isolated local services and roll back their transactions. Deployment migrations and Neon credentials are outside this stage.
+
+Prisma CLI, client and adapter are pinned together on 7.10.1. npm overrides under Prisma and its configuration package select patched 3.x versions of mysql2 and effect for the CLI dependency tree. Review these overrides on the next Prisma upgrade. The application uses PostgreSQL only.

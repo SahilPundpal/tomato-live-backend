@@ -160,3 +160,30 @@ export function parseEnv(input: NodeJS.ProcessEnv) {
       : validate(services, input);
   return { ...config, ...urls };
 }
+
+// Prisma CLI commands may target only the two Compose databases.
+export function localMigrationUrl(
+  input: NodeJS.ProcessEnv,
+  target: 'development' | 'test',
+) {
+  if (input.NODE_ENV === 'production') {
+    throw new Error('Local migrations are disabled in production');
+  }
+  if (target === 'test') {
+    return parseEnv({ ...input, NODE_ENV: 'test' }).DATABASE_URL.href;
+  }
+  const { NODE_ENV, DATABASE_URL: db } = parseEnv(input);
+  if (
+    NODE_ENV !== 'development' ||
+    !loopback.has(db.hostname) ||
+    (db.port || '5432') !== '5432' ||
+    db.pathname !== '/tomato_live' ||
+    db.search
+  ) {
+    throw new Error(
+      'Use the local tomato_live database on port 5432 without query parameters',
+    );
+  }
+  db.hostname = '127.0.0.1';
+  return db.href;
+}

@@ -1,4 +1,7 @@
 import { Pool } from 'pg';
+import { createPrisma } from './prisma.js';
+
+const probe = { text: 'SELECT 1', query_timeout: 1_000 };
 
 export function createDatabase(url: URL) {
   const pool = new Pool({
@@ -11,19 +14,27 @@ export function createDatabase(url: URL) {
     enableChannelBinding: url.searchParams.get('channel_binding') === 'require',
     max: 10,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 1_000,
-    query_timeout: 1_000,
+    connectionTimeoutMillis: 3_000,
+    statement_timeout: 10_000,
   });
 
   pool.on('error', () => {
     console.error('An idle PostgreSQL connection failed');
   });
 
+  const prisma = createPrisma(pool);
   return {
     pool,
+    prisma,
     check: async () => {
-      await pool.query('SELECT 1');
+      await pool.query(probe);
     },
-    close: () => pool.end(),
+    async close() {
+      try {
+        await prisma.$disconnect();
+      } finally {
+        await pool.end();
+      }
+    },
   };
 }

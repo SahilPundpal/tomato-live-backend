@@ -2,11 +2,13 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application provides liveness, dependency readiness and JSON errors. It can connect to PostgreSQL and Redis. There are no business tables, migrations, authentication, dispatch or tracking features yet.
+The Express application provides liveness, dependency readiness and JSON errors. Prisma 7 and PostgreSQL define the initial relational schema, and Redis connectivity is available. Authentication, order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the data model and transaction boundaries.
 
 ## Getting started
 
 Use Node.js 22.18.0 and npm 10.9.3 to match the development environment. For local services, start Docker Desktop with Linux containers and Docker Compose v2 or newer. From the repository root, install dependencies with `npm ci`.
+
+Run `npm run db:generate` after installation and after editing the schema. The ESM TypeScript client is generated into `src/generated/prisma/` and ignored by Git. Generation and validation require no database credentials. The build also generates the client before compiling.
 
 For a fresh checkout, copy `.env.example` to `.env` once. In PowerShell use `Copy-Item .env.example .env` only if the file is absent. Choose two different URL-safe local passwords and replace each placeholder in both its password field and the corresponding URL. Keep this ignored file private. The PostgreSQL image initializes passwords only when the volume is empty.
 
@@ -14,6 +16,9 @@ For a fresh checkout, copy `.env.example` to `.env` once. In PowerShell use `Cop
 docker compose config --quiet
 npm run infra:up
 npm run infra:status
+npm run db:validate
+npm run db:deploy
+npm run db:status
 npm run dev
 ```
 
@@ -39,9 +44,27 @@ Each service has its own named volume and health check. Redis uses append-only p
 - Compose reads `POSTGRES_PASSWORD` and `TEST_POSTGRES_PASSWORD` from the local file. These initialize separate local users. Neither Compose password is needed by the deployed app.
 - Test mode requires `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The production app does not need test settings.
 
-Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. A single shared PostgreSQL pool opens connections on demand, with one-second connection and query timeouts. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
+Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
 
 On SIGINT or SIGTERM the server stops accepting new requests, drains existing requests, then closes the pool and Redis client. Duplicate signals do not repeat cleanup. A ten-second deadline bounds shutdown.
+
+## Database workflow
+
+| Command                  | Effect                                                                             |
+| ------------------------ | ---------------------------------------------------------------------------------- |
+| `npm run db:validate`    | Validate the Prisma schema offline                                                 |
+| `npm run db:generate`    | Generate the Prisma Client                                                         |
+| `npm run db:migrate`     | Print a proposed SQL diff from local development to the schema without applying it |
+| `npm run db:deploy`      | Apply pending migration files to development                                       |
+| `npm run db:status`      | Check development migration history                                                |
+| `npm run db:test:deploy` | Apply pending migration files to the dedicated test database                       |
+| `npm run db:test:status` | Check test migration history                                                       |
+
+Use the npm scripts so `prisma.config.ts` can select the intended local target. Development requires loopback port 5432 and database `tomato_live`. Test commands use the same isolation checks as the infrastructure tests. Production mode and remote migration targets are rejected.
+
+For a schema change, start with an up-to-date development database. Create a new timestamped directory in `prisma/migrations/` and run `npm run db:migrate -- --output prisma/migrations/<new_directory>/migration.sql` with the actual directory name. Review the SQL, preserve custom checks and partial indexes, and apply the reviewed file separately to each local database. Never edit a migration already applied. Regenerate the client and run both suites.
+
+The schema groups users and profiles, orders and line items, payment events, offers and assignments, status history, customer-scoped idempotency records, outbox events and support classifications. PostgreSQL checks workload, coordinates, amounts, quantities, expiry and retry state. Composite foreign keys enforce ownership. Partial indexes limit pending and accepted offers while preserving expired attempts.
 
 ## Development and testing
 
@@ -64,11 +87,13 @@ Run real infrastructure tests separately, with the app stopped or running.
 
 ```sh
 npm run infra:test:up
+npm run db:test:deploy
+npm run db:test:status
 npm run test:infra
 npm run infra:test:down
 ```
 
-The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. The suite queries PostgreSQL read-only and deletes only its own unique, expiring Redis key. Stopping tests preserves both test volumes.
+The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
 For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs and any custom `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
@@ -112,17 +137,23 @@ src/
   config/
     env.ts                   Zod validation and test isolation
     database.ts              PostgreSQL connection pool
+    prisma.ts                Prisma Client using the shared pool
     redis.ts                 Redis connection and recovery
   middleware/
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
 tests/
   config/env.test.ts         Environment and isolation tests
+  config/migrations.test.ts  Migration target guards
   infra/services.test.ts     Dedicated local service tests
+  infra/schema.test.ts       PostgreSQL constraints and Prisma persistence
   integration/
     health.test.ts           Health and error response tests
     readiness.test.ts        Controlled dependency checks
 docker-compose.yml           Local development and test services
+prisma.config.ts             Local migration target selection
+prisma/schema.prisma         Relational models and enums
+prisma/migrations/           Reviewed PostgreSQL migrations
 tsconfig.json                Strict checks for source and tests
 tsconfig.build.json          Application-only build
 ```
@@ -132,3 +163,4 @@ tsconfig.build.json          Application-only build
 - ChatGPT assisted with project planning.
 - Codex assisted with initial project scaffolding, configuration, Express middleware, integration tests, documentation, and verification.
 - Codex assisted with Compose setup, environment validation, service connections, test isolation, readiness, shutdown handling, infrastructure tests and local verification.
+- Codex assisted with Prisma integration, schema design, SQL constraints and migration review, local migration execution, persistence tests and architecture documentation.

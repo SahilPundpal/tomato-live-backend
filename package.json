@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "node --watch --env-file-if-exists=.env --import tsx src/server.ts",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "prisma generate && tsc -p tsconfig.build.json",
     "start": "node --enable-source-maps dist/server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -18,13 +18,30 @@
     "test": "vitest run --exclude=tests/infra/**",
     "test:watch": "vitest --watch --exclude=tests/infra/**",
     "test:infra": "vitest run tests/infra",
+    "db:generate": "prisma generate",
+    "db:validate": "prisma validate",
+    "db:migrate": "prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script",
+    "db:deploy": "prisma migrate deploy",
+    "db:status": "prisma migrate status",
+    "db:test:deploy": "prisma migrate deploy",
+    "db:test:status": "prisma migrate status",
     "infra:up": "docker compose -p tomato-live up -d --wait --wait-timeout 90 postgres redis",
     "infra:down": "docker compose -p tomato-live stop postgres redis",
     "infra:status": "docker compose -p tomato-live --profile test ps -a",
     "infra:test:up": "docker compose -p tomato-live --profile test up -d --wait --wait-timeout 90 postgres-test redis-test",
     "infra:test:down": "docker compose -p tomato-live --profile test stop postgres-test redis-test"
   },
+  "overrides": {
+    "prisma": {
+      "mysql2": "3.27.0"
+    },
+    "@prisma/config": {
+      "effect": "3.22.6"
+    }
+  },
   "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
     "express": "^5.1.0",
     "ioredis": "^5.11.1",
     "pg": "^8.23.1",
@@ -39,6 +56,7 @@
     "eslint": "^10.0.0",
     "globals": "^17.0.0",
     "prettier": "^3.0.0",
+    "prisma": "7.10.1",
     "supertest": "^7.1.0",
     "tsx": "^4.20.0",
     "typescript": "~6.0.0",
