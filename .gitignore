@@ -1,0 +1,36 @@
+# Dependencies and local npm cache
+node_modules/
+.npm-cache/
+.npm/
+
+# Builds and test output
+dist/
+coverage/
+*.tsbuildinfo
+.eslintcache
+
+# Local configuration
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+*.temp
+*.swp
+*~
+tmp/
+temp/
+.cache/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.suo
+*.sln.docstates
+.DS_Store
+Thumbs.db
+Desktop.ini
