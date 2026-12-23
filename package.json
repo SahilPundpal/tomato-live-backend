@@ -15,16 +15,26 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "vitest run",
-    "test:watch": "vitest --watch"
+    "test": "vitest run --exclude=tests/infra/**",
+    "test:watch": "vitest --watch --exclude=tests/infra/**",
+    "test:infra": "vitest run tests/infra",
+    "infra:up": "docker compose -p tomato-live up -d --wait --wait-timeout 90 postgres redis",
+    "infra:down": "docker compose -p tomato-live stop postgres redis",
+    "infra:status": "docker compose -p tomato-live --profile test ps -a",
+    "infra:test:up": "docker compose -p tomato-live --profile test up -d --wait --wait-timeout 90 postgres-test redis-test",
+    "infra:test:down": "docker compose -p tomato-live --profile test stop postgres-test redis-test"
   },
   "dependencies": {
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "ioredis": "^5.11.1",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/express": "^5.0.0",
     "@types/node": "^22.18.0",
+    "@types/pg": "^8.23.1",
     "@types/supertest": "^6.0.0",
     "eslint": "^10.0.0",
     "globals": "^17.0.0",

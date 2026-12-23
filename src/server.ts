@@ -1,12 +1,46 @@
-import { app } from './app.js';
+import { createApp } from './app.js';
+import { createDatabase } from './config/database.js';
+import { parseEnv } from './config/env.js';
+import { createRedis } from './config/redis.js';
 
-const configuredPort = process.env.PORT ?? '3000';
-const port = Number(configuredPort);
+const env = parseEnv(process.env);
+const database = createDatabase(env.DATABASE_URL);
+const redis = createRedis(env.REDIS_URL);
+const app = createApp({ postgres: database.check, redis: redis.check });
 
-if (!/^\d+$/.test(configuredPort) || port < 1 || port > 65535) {
-  throw new Error('PORT must be an integer between 1 and 65535');
+// Listen without waiting for dependencies. The pool connects on demand and
+// ioredis keeps retrying in the background after a failed first attempt.
+redis.connect().catch(() => {
+  console.warn('Redis initially unavailable, retrying');
+});
+const server = app.listen(env.PORT, () => {
+  console.log(`Tomato Live listening on port ${env.PORT}`);
+});
+
+let stopping = false;
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+
+  const deadline = setTimeout(() => {
+    console.error('Shutdown timed out');
+    process.exit(1);
+  }, 10_000);
+  deadline.unref();
+
+  server.close((error) => {
+    void Promise.allSettled([database.close(), redis.close()]).then(
+      (results) => {
+        if (error || results.some((result) => result.status === 'rejected')) {
+          console.error('Shutdown failed');
+          process.exitCode = 1;
+        } else {
+          console.log('HTTP, PostgreSQL and Redis closed');
+        }
+      },
+    );
+  });
 }
 
-app.listen(port, () => {
-  console.log(`Tomato Live listening on port ${port}`);
-});
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

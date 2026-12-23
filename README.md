@@ -2,20 +2,46 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The initial Express application provides a health check and consistent JSON error responses. Dispatch, tracking, authentication, and data storage are planned. No database, Redis instance, Docker container, or credentials are needed at this stage.
+The Express application provides liveness, dependency readiness and JSON errors. It can connect to PostgreSQL and Redis. There are no business tables, migrations, authentication, dispatch or tracking features yet.
 
 ## Getting started
 
-Use Node.js 22.18.0 and npm 10.9.3 to match the development environment. From the repository root, run
+Use Node.js 22.18.0 and npm 10.9.3 to match the development environment. For local services, start Docker Desktop with Linux containers and Docker Compose v2 or newer. From the repository root, install dependencies with `npm ci`.
+
+For a fresh checkout, copy `.env.example` to `.env` once. In PowerShell use `Copy-Item .env.example .env` only if the file is absent. Choose two different URL-safe local passwords and replace each placeholder in both its password field and the corresponding URL. Keep this ignored file private. The PostgreSQL image initializes passwords only when the volume is empty.
 
 ```sh
-npm ci
+docker compose config --quiet
+npm run infra:up
+npm run infra:status
 npm run dev
 ```
 
-Open [http://localhost:3000/health](http://localhost:3000/health). The development server watches source files and loads an optional `.env` file. To customize it, copy `.env.example` to `.env` and edit the values. In PowerShell, use `Copy-Item .env.example .env`.
+Open [health](http://localhost:3000/health) and [readiness](http://localhost:3000/ready). The development server watches source files and reads `.env` with Node's built-in loader. Stop the app with Ctrl+C. Use `npm run infra:down` to stop only the two development services and retain their named volumes.
 
-`PORT` defaults to `3000` and accepts integers from 1 through 65535. An invalid value stops startup. Express uses `NODE_ENV` to select its environment.
+## Local services
+
+PostgreSQL is the intended store for durable orders and transactional assignments. Redis will support short-lived location data and dispatch queues. The app runs on the host. Compose project `tomato-live` binds every published port to `127.0.0.1`.
+
+| Service         | Host port | Purpose                                           |
+| --------------- | --------- | ------------------------------------------------- |
+| `postgres`      | 5432      | PostgreSQL 16, development database `tomato_live` |
+| `redis`         | 6379      | Redis 7.4, development                            |
+| `postgres-test` | 5433      | PostgreSQL 16, test database `tomato_live_test`   |
+| `redis-test`    | 6380      | Redis 7.4, tests only                             |
+
+Each service has its own named volume and health check. Redis uses append-only persistence and `noeviction`. The test profile uses a separate Docker network. The two start commands wait up to 90 seconds for their services to become healthy. `npm run infra:status` shows both groups, including stopped containers.
+
+### Environment
+
+- `NODE_ENV` accepts `development` (default), `test` and `production`. `PORT` defaults to 3000 and accepts integers from 1 through 65535.
+- Development and production require `DATABASE_URL` and `REDIS_URL`. Use `postgres://` or `postgresql://` with a database name. For Neon use `sslmode=require` or `sslmode=verify-full` for verified TLS. The optional `channel_binding=require` enables channel binding support. Redis accepts `redis://` or `rediss://` for TLS and an optional numeric database index.
+- Compose reads `POSTGRES_PASSWORD` and `TEST_POSTGRES_PASSWORD` from the local file. These initialize separate local users. Neither Compose password is needed by the deployed app.
+- Test mode requires `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The production app does not need test settings.
+
+Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. A single shared PostgreSQL pool opens connections on demand, with one-second connection and query timeouts. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
+
+On SIGINT or SIGTERM the server stops accepting new requests, drains existing requests, then closes the pool and Redis client. Duplicate signals do not repeat cleanup. A ten-second deadline bounds shutdown.
 
 ## Development and testing
 
@@ -27,16 +53,26 @@ Open [http://localhost:3000/health](http://localhost:3000/health). The developme
 | `npm run lint:fix`     | Apply available ESLint fixes                        |
 | `npm run format`       | Format files with Prettier                          |
 | `npm run format:check` | Check formatting without writing files              |
-| `npm test`             | Run all Vitest integration tests once               |
+| `npm test`             | Run ordinary tests once without external services   |
 | `npm run test:watch`   | Rerun affected tests on changes                     |
 | `npm run build`        | Compile application code and source maps to `dist/` |
 | `npm start`            | Run the compiled server with Node.js                |
 
-Supertest exercises the Express app directly. You can run the tests with the development server stopped.
+Supertest exercises the Express app directly. `npm test` and `npm run test:watch` require neither a running server nor Docker. Readiness tests use controlled probes.
 
-For production, run `npm run build` followed by `npm start`. Set `NODE_ENV=production` and any custom `PORT` in the process environment. The start script does not load the development `.env` file.
+Run real infrastructure tests separately, with the app stopped or running.
 
-## Health check
+```sh
+npm run infra:test:up
+npm run test:infra
+npm run infra:test:down
+```
+
+The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. The suite queries PostgreSQL read-only and deletes only its own unique, expiring Redis key. Stopping tests preserves both test volumes.
+
+For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs and any custom `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+
+## Health and readiness
 
 `GET /health` returns HTTP 200 with content type `application/json` when the app is responding.
 
@@ -46,6 +82,14 @@ For production, run `npm run build` followed by `npm start`. Set `NODE_ENV=produ
   "service": "tomato-live-backend"
 }
 ```
+
+Liveness never calls either dependency. `GET /ready` runs PostgreSQL `SELECT 1` and Redis `PING` concurrently with a 2.5-second deadline per probe. It returns HTTP 200 when both succeed.
+
+```json
+{ "status": "ready", "services": { "postgres": "up", "redis": "up" } }
+```
+
+If a probe fails or times out, the response is HTTP 503 with `status` set to `not_ready` and each failed service marked `down`. No connection details are returned.
 
 Unknown routes return HTTP 404 with code `NOT_FOUND`. Malformed JSON returns HTTP 400 with code `INVALID_JSON`. Both responses use the same error structure.
 
@@ -63,13 +107,22 @@ Unknown routes return HTTP 404 with code `NOT_FOUND`. Malformed JSON returns HTT
 ```text
 src/
   app.ts                     Express setup and route registration
-  server.ts                  Port validation and HTTP listener
+  server.ts                  HTTP listener and connection lifecycle
+  readiness.ts               Concurrent probes and deadlines
+  config/
+    env.ts                   Zod validation and test isolation
+    database.ts              PostgreSQL connection pool
+    redis.ts                 Redis connection and recovery
   middleware/
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
 tests/
+  config/env.test.ts         Environment and isolation tests
+  infra/services.test.ts     Dedicated local service tests
   integration/
     health.test.ts           Health and error response tests
+    readiness.test.ts        Controlled dependency checks
+docker-compose.yml           Local development and test services
 tsconfig.json                Strict checks for source and tests
 tsconfig.build.json          Application-only build
 ```
@@ -78,3 +131,4 @@ tsconfig.build.json          Application-only build
 
 - ChatGPT assisted with project planning.
 - Codex assisted with initial project scaffolding, configuration, Express middleware, integration tests, documentation, and verification.
+- Codex assisted with Compose setup, environment validation, service connections, test isolation, readiness, shutdown handling, infrastructure tests and local verification.
