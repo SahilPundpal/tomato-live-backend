@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
 const base = z.object({
+  ENABLE_EVAL_ENDPOINTS: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
   NODE_ENV: z
     .enum(['development', 'test', 'production'])
     .default('development'),
@@ -73,6 +77,7 @@ const testServices = services.partial().extend({
 });
 
 const hints: Record<string, string> = {
+  ENABLE_EVAL_ENDPOINTS: 'use true or false',
   JWT_SECRET: 'use 32 random bytes encoded as 64 hexadecimal characters',
   JWT_EXPIRES_IN: 'use a positive duration up to 7 days, such as 30m or 24h',
   NODE_ENV: 'use development, test or production',

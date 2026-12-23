@@ -1,0 +1,69 @@
+import SwaggerParser from '@apidevtools/swagger-parser';
+import type { OpenAPIV3 } from 'openapi-types';
+import request from 'supertest';
+import { expect, it } from 'vitest';
+import { app } from '../../src/app.js';
+
+it('serves Swagger HTML and local UI assets with same-origin initialization', async () => {
+  const page = await request(app)
+    .get('/docs')
+    .redirects(1)
+    .expect(200)
+    .expect('Content-Type', /html/);
+  expect(page.text).toContain('swagger-ui');
+  for (const file of [
+    'swagger-ui.css',
+    'swagger-ui-bundle.js',
+    'swagger-ui-standalone-preset.js',
+    'swagger-ui-init.js',
+  ]) {
+    expect(page.text).toContain('./' + file);
+    const asset = await request(app)
+      .get('/docs/' + file)
+      .expect(200);
+    expect(asset.type).toMatch(file.endsWith('.css') ? /css/ : /javascript/);
+    if (file === 'swagger-ui-init.js') {
+      expect(asset.text).toContain('/openapi.json');
+      expect(asset.text).toMatch(/"persistAuthorization":\s*false/);
+    }
+  }
+});
+
+it('validates the default OpenAPI document and only requires bearer auth for me', async () => {
+  const res = await request(app)
+    .get('/openapi.json')
+    .expect(200)
+    .expect('Content-Type', /json/);
+  const spec = await SwaggerParser.validate(res.body as OpenAPIV3.Document);
+  expect(spec).toMatchObject({
+    openapi: '3.0.3',
+    info: { title: 'Tomato Live – Order Dispatch and Live Tracking Backend' },
+    servers: [{ url: '/' }],
+    components: {
+      securitySchemes: {
+        bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+      },
+    },
+    paths: { '/api/auth/me': { get: { security: [{ bearerAuth: [] }] } } },
+  });
+  expect(Object.keys(spec.paths ?? {}).sort()).toEqual([
+    '/api/auth/login',
+    '/api/auth/me',
+    '/api/auth/register',
+    '/health',
+    '/ready',
+  ]);
+  expect(res.text).not.toMatch(
+    /localhost|127\.0\.0\.1|JWT_SECRET|passwordHash|eyJ[\w-]+\.|\/api\/eval|EvaluationRequest/,
+  );
+  expect(spec).not.toHaveProperty('security');
+  for (const path of [
+    '/health',
+    '/ready',
+    '/api/auth/register',
+    '/api/auth/login',
+  ]) {
+    expect(spec.paths?.[path]).not.toHaveProperty('get.security');
+    expect(spec.paths?.[path]).not.toHaveProperty('post.security');
+  }
+});

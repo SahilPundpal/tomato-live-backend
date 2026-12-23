@@ -13,6 +13,9 @@ flowchart LR
     Ready --> Redis[(Redis)]
     App --> Auth[Authentication]
     Auth --> Prisma
+    App --> Evaluation[Optional evaluation actors]
+    Evaluation --> Prisma
+    App --> Docs[Swagger UI and OpenAPI]
     Prisma[Prisma Client] --> Adapter[PrismaPg]
     Adapter --> Pool
     Pool --> DB[(PostgreSQL)]
@@ -45,13 +48,34 @@ Unknown emails and null-hash accounts perform one full Argon2id hash and discard
 
 `authenticate` reads the Bearer header, verifies the token and fetches the current user by subject. A missing or inactive user or changed role invalidates access immediately. The lookup selects profile IDs and activity only for the relevant role and excludes password hashes. The extra database read allows account changes to take effect during the token lifetime. Database outages remain server errors.
 
-Evaluation actors may have a null password hash because they have no interactive credential. A trusted future evaluation service can call the same token issuer after provisioning them. Password login still fails for these accounts. No evaluation API or refresh flow exists yet. Protect tokens in transit with HTTPS and keep signing keys separate by environment. Replacing the single key invalidates outstanding tokens. There is no individual token revocation list or rate limiter at this stage.
+Evaluation actors have a null password hash and use the same token issuer. Password login fails for these accounts. Protect tokens in transit with HTTPS and keep signing keys separate by environment. Replacing the single key invalidates outstanding tokens. There is no refresh flow, individual token revocation list or rate limiter at this stage.
 
 ### Role and ownership
 
 `requireRole` checks only the authenticated identity. An absent identity yields 401. An authenticated role outside the explicit allowlist yields 403, including ADMIN unless listed. Tests exercise the combinations on a separate Express instance.
 
 Resource authorization belongs to future business routes. For an order, compare the customer's User UUID with `customerId`. For rider and restaurant operations, require a linked, active profile and compare `riderId` or `restaurantId` with the resource. These profile IDs differ from the User UUID in `sub`. The request identity carries `riderIsActive` or `restaurantIsActive` internally so account activity and profile eligibility remain separate. Profile retrieval exposes the relevant ID only.
+
+## Evaluation actor provisioning
+
+The server passes the parsed `ENABLE_EVAL_ENDPOINTS` flag into the application factory. The default is disabled. In that state `POST /api/eval/actors` returns the standard 404 before body parsing or database access. Explicitly enabling the flag in any environment, including production, allows unauthenticated provisioning. Isolate the competition deployment and its synthetic data from real accounts. Disabling the flag and restarting prevents new requests but leaves existing accounts and issued tokens intact.
+
+1. A strict Zod schema limits each category to 0–1,000 and rider capacity to 1–100. It checks coordinate ranges and rejects role overrides. Three zero counts return empty arrays immediately.
+2. The service assigns random UUIDs before insertion. Each user has a unique UUID-based `@example.invalid` address and a fixed role. No password hashing is needed. Riders and restaurants receive separate profile UUIDs linked through `userId`. Rider workload starts at zero. Restaurants use a random bearing and a spherical offset of up to 495 metres, allowing for six-decimal storage. The calculation works at the poles and wraps longitude.
+3. The existing JWT utility signs batches of up to 32 users before any transaction begins. Every subject is `User.id`. The response uses `User.id` for customers, `Rider.id` for riders and `Restaurant.id` for restaurants. The latter two match the profile fields in `/api/auth/me`.
+4. The shared Prisma Client runs a single `$transaction` with at most three `createMany` operations, inserting users first and then each nonempty profile group. Any failed insert rolls back the entire batch, including uniqueness conflicts. The controller sends the prepared response only after commit, with `Cache-Control: no-store`. Unexpected failures use the generic error handler.
+
+Repeated requests provision distinct identities, so retrying after a lost response can create another batch. The per-request limits do not bound aggregate traffic. Provisioning writes no rider locations or orders. Dispatch eligibility will require a fresh location ping through a future endpoint.
+
+### Local actor provisioning measurement
+
+One HTTP POST to the compiled production-mode server on Windows 11 with Node.js 22.18.0, Prisma 7.10.1 and the isolated Docker PostgreSQL 16 and Redis 7.4 services returned **HTTP 200 in 1,245.33 ms**. Timing covered the loopback request through parsing the JSON response. The request created 100 riders at capacity 2, 10 restaurants and 300 customers near (21.2514, 81.6296). Subsequent checks verified the stored relationships, all token subjects and a successful profile lookup per role. Cleanup targeted those identities only. This single measurement covers provisioning only. Dispatch performance and sustained throughput remain unmeasured.
+
+## API documentation
+
+The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks and authentication are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
+
+`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. Only `GET /api/auth/me` declares Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
 
 ## Relationships
 
@@ -79,7 +103,7 @@ erDiagram
 
 ### Data and guarantees
 
-All models use database-generated UUIDs and timezone-aware timestamps with millisecond precision. Prisma maps camelCase fields to snake_case columns. Prisma maintains `updatedAt` on mutable records. Direct SQL updates must set that timestamp themselves. Foreign keys restrict deletion of referenced records. Prefer deactivation for users, riders and restaurants with history.
+All models have database defaults for UUIDs and use timezone-aware timestamps with millisecond precision. Evaluation inserts supply their own UUIDs. Prisma maps camelCase fields to snake_case columns. Prisma maintains `updatedAt` on mutable records. Direct SQL updates must set that timestamp themselves. Foreign keys restrict deletion of referenced records. Prefer deactivation for users, riders and restaurants with history.
 
 | Model              | Responsibility and database rules                                                                                                                                                                            |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

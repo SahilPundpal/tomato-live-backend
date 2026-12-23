@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profile retrieval, role checks, liveness and dependency readiness. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authentication flow, data model and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profile retrieval, role checks, liveness, dependency readiness and optional evaluation actor generation. Swagger UI documents the available API. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authentication flow, data model and transaction boundaries.
 
 ## Getting started
 
@@ -49,6 +49,7 @@ Each service has its own named volume and health check. Redis uses append-only p
 - Development and production require `DATABASE_URL` and `REDIS_URL`. Use `postgres://` or `postgresql://` with a database name. For Neon use `sslmode=require` or `sslmode=verify-full` for verified TLS. The optional `channel_binding=require` enables channel binding support. Redis accepts `redis://` or `rediss://` for TLS and an optional numeric database index.
 - Compose reads `POSTGRES_PASSWORD` and `TEST_POSTGRES_PASSWORD` from the local file. These initialize separate local users. Neither Compose password is needed by the deployed app.
 - Test mode requires `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The production app does not need test settings.
+- `ENABLE_EVAL_ENDPOINTS` accepts only lowercase `true` and `false`. It defaults to `false` when absent. **Set `ENABLE_EVAL_ENDPOINTS=true` explicitly on the competition deployment**, including when `NODE_ENV=production`. Use a separate deployment with synthetic data only. Anyone with access to this endpoint can create accounts and receive working credentials.
 - HTTP startup requires `JWT_SECRET`, exactly 32 cryptographically random bytes encoded as 64 hexadecimal characters. Supply a separate key for each deployment. `JWT_EXPIRES_IN` defaults to `24h` and accepts a positive integer followed by `s`, `m`, `h` or `d` up to seven days. Tests use ephemeral keys. Prisma commands require no JWT settings.
 
 Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
@@ -102,7 +103,47 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-Authentication tests create uniquely named accounts and remove only their own profiles and users. For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+Authentication and evaluation tests create unique accounts and remove only their own profiles and users. For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+
+## Swagger UI and OpenAPI
+
+With the server running, open [Swagger UI at /docs](http://localhost:3000/docs) or download the [OpenAPI 3.0.3 document](http://localhost:3000/openapi.json). Both use the current server. The evaluation operation appears only when enabled.
+
+1. Expand a request, select **Try it out**, edit the JSON if needed and select **Execute**. For a token, use login or generate an evaluation actor below.
+2. Select **Authorize**, paste the token alone into `bearerAuth`, select **Authorize** and close the dialog. Swagger adds the Bearer prefix. Authorization is cleared on reload.
+3. Execute `GET /api/auth/me` to inspect that identity. For a direct HTTP request, set `Authorization: Bearer <token>`. Treat response bodies and generated curl commands as sensitive.
+
+## Evaluation actors
+
+To provision simulator accounts locally, set `ENABLE_EVAL_ENDPOINTS=true` in the ignored `.env` for an isolated database and restart with `npm run dev`. Send `POST /api/eval/actors` as `application/json` using Swagger or an HTTP client. No login, API key or custom header is required. With the flag disabled the route returns HTTP 404 `NOT_FOUND` without writing data.
+
+```json
+{
+  "riders": 1,
+  "restaurants": 1,
+  "customers": 1,
+  "near": { "lat": 21.2514, "lng": 81.6296 },
+  "rider_capacity": 2
+}
+```
+
+The HTTP 200 response has `Cache-Control: no-store`. Placeholders below stand for UUIDs and signed tokens.
+
+```json
+{
+  "riders": [
+    { "id": "<rider profile UUID>", "token": "<rider JWT>", "capacity": 2 }
+  ],
+  "restaurants": [
+    { "id": "<restaurant profile UUID>", "token": "<restaurant JWT>" }
+  ],
+  "customers": [{ "id": "<customer user UUID>", "token": "<customer JWT>" }]
+}
+```
+
+All fields are required. To bound resource use, each count accepts integers from 0 to 1,000 and `rider_capacity` accepts integers from 1 to 100. The simulator example uses 100 riders, 10 restaurants and 300 customers with capacity 2. Each zero count produces an empty array. Three zeros skip database work. Coordinates must be finite numbers with latitude from −90 to 90 and longitude from −180 to 180. Numeric strings, extra fields and role overrides return HTTP 400 `VALIDATION_ERROR`. There is no ADMIN option.
+
+Each call creates fresh active accounts with no password. Use their tokens immediately with `/api/auth/me`. JWT subjects always identify users. Customer IDs match `user.id`, rider IDs match `user.riderId` and restaurant IDs match `user.restaurantId`. Restaurant pickup points are within approximately 500 metres of `near`. Riders start with zero active orders and reserved offers. They will need valid location updates before dispatch eligibility. Location ingestion and dispatch are future work.
 
 ## Authentication
 
@@ -174,7 +215,7 @@ HTTP 200 has the same `user` envelope as registration. It reflects current datab
 | `RESTAURANT` | Provisioned restaurant operator. The response includes `restaurantId` when linked.    |
 | `ADMIN`      | Provisioned administrator. Access must be explicitly granted on each protected route. |
 
-Active accounts of all four roles can log in with valid password credentials. Accounts without a password hash cannot log in. A trusted service can explicitly issue a token for such accounts. No public privileged registration or evaluation endpoint is provided.
+Active accounts of all four roles can log in with valid password credentials. Evaluation accounts have a null password hash and cannot use password login. Public registration always creates a customer.
 
 ### Authentication errors
 
@@ -244,10 +285,14 @@ src/
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
   modules/auth/              Routes, controllers, validation and persistence
+  modules/evaluation/        Simulator account generation and nearby pickup points
+  docs/                      OpenAPI paths, schemas and example payloads
   types/express.d.ts         Typed request identity
   utils/                     Password, JWT and public error utilities
 tests/
-  unit/                      Password and JWT checks with ephemeral keys
+  unit/                      Password, JWT, coordinate and input checks
+  config/evaluation.test.ts  Evaluation flag parsing
+  infra/evaluation.test.ts   Provisioning, identity, rollback and enabled OpenAPI
   infra/auth.fixtures.ts     Isolated test identities and cleanup
   infra/register.test.ts     Registration and duplicate races
   infra/login.test.ts        Login and current profile
@@ -257,6 +302,7 @@ tests/
   infra/services.test.ts     Dedicated local service tests
   infra/schema.test.ts       PostgreSQL constraints and Prisma persistence
   integration/
+    docs.test.ts             Swagger assets and default OpenAPI contract
     health.test.ts           Health and error response tests
     readiness.test.ts        Controlled dependency checks
 docker-compose.yml           Local development and test services
@@ -274,3 +320,4 @@ tsconfig.build.json          Application-only build
 - Codex assisted with Compose setup, environment validation, service connections, test isolation, readiness, shutdown handling, infrastructure tests and local verification.
 - Codex assisted with Prisma integration, schema design, SQL constraints and migration review, local migration execution, persistence tests and architecture documentation.
 - Codex assisted with test-first authentication development, Argon2id and JWT configuration, customer registration, login, profile retrieval, role checks, documentation and local verification.
+- Codex wrote and ran tests for evaluation actors and OpenAPI, implemented bulk provisioning and Swagger UI, checked the compiled app and browser UI, measured one local provisioning request and updated the documentation.

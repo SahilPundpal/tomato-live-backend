@@ -11,6 +11,7 @@ const app = createApp({
   postgres: database.check,
   redis: redis.check,
   auth: { prisma: database.prisma, jwt },
+  enableEvalEndpoints: env.ENABLE_EVAL_ENDPOINTS,
 });
 
 // Listen without waiting for dependencies. The pool connects on demand and
