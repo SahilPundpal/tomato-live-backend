@@ -104,7 +104,7 @@ export const orderPaths: API.PathsObject = {
       tags: ['Orders'],
       summary: 'Place an order as a customer',
       description:
-        'Authorize with a customer token, replace restaurant_id with a live profile UUID and enter a fresh key. Total is the sum of quantity × unit_price in rupees, up to 9,999,999,999.99. Payment starts PENDING even for zero totals. Reusing a key for this customer returns 409 without replay.',
+        'Authorize with a customer token and replace restaurant_id with an active profile UUID. Total is the sum of quantity × unit_price in rupees, up to 9,999,999,999.99. Payment starts PENDING even for zero totals. Submit the example with key order-request-001 for 201. Repeat it with that key for 200 and the current state of the same order. Change the first quantity from 2 to 3 with that key for 409. Item sequence matters.',
       security: [{ bearerAuth: [] }],
       parameters: [
         {
@@ -112,7 +112,8 @@ export const orderPaths: API.PathsObject = {
           name: 'Idempotency-Key',
           required: true,
           description:
-            'One nonblank printable ASCII key per order. Commas and duplicate headers are rejected.',
+            'One nonblank printable ASCII key per customer and order. Case-sensitive after trimming outer spaces. Commas and duplicate headers are rejected. Use the same key after a timeout.',
+          example: 'order-request-001',
           schema: {
             type: 'string',
             minLength: 1,
@@ -124,7 +125,25 @@ export const orderPaths: API.PathsObject = {
       requestBody: requestBody('CreateOrderRequest'),
       responses: {
         ...inputErrors,
-        201: response('Order placed.', 'CreatedOrder', placed),
+        200: {
+          ...response(
+            'Existing order in its current state. No new writes.',
+            'CreatedOrder',
+            placed,
+          ),
+          headers: {
+            'Idempotency-Replayed': {
+              description:
+                'Always true on a successful replay. Omitted on creation.',
+              schema: { type: 'boolean', example: true },
+            },
+          },
+        },
+        201: response(
+          'New order placed. Idempotency-Replayed is omitted.',
+          'CreatedOrder',
+          placed,
+        ),
         400: response(
           'Invalid JSON or order data, excessive price precision, ORDER_TOTAL_OVERFLOW, IDEMPOTENCY_KEY_REQUIRED or INVALID_IDEMPOTENCY_KEY.',
         ),
@@ -139,12 +158,13 @@ export const orderPaths: API.PathsObject = {
           },
         }),
         409: response(
-          'RESTAURANT_UNAVAILABLE or an already used key (IDEMPOTENCY_CONFLICT).',
+          'IDEMPOTENCY_CONFLICT for different contents under this customer’s key, or RESTAURANT_UNAVAILABLE for a new placement.',
           'ApiError',
           {
             error: {
               code: 'IDEMPOTENCY_CONFLICT',
-              message: 'Idempotency-Key already used.',
+              message:
+                'This idempotency key has already been used with a different request.',
             },
           },
         ),

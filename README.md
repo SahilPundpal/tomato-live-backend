@@ -105,7 +105,9 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, retrieval, privacy and duplicate handling. It cleans up the rows belonging to its generated accounts and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, identical replay, conflicting reuse, retrieval, privacy and row counts. It cleans up only the rows belonging to its generated accounts, then closes its server and connections. Rebuild after source edits before running it again.
+
+With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
 For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
@@ -205,7 +207,32 @@ The competition brief specifies the endpoints, key header and core response fiel
 
 The server sums quantity × unit price using exact decimal arithmetic. Prices and totals use rupees throughout, including the planned payment amount. The maximum total is 9,999,999,999.99. The API sends JSON numbers, so ₹0.30 may appear as `0.3`. Zero-priced items and zero-total orders are valid and still start with payment pending. These assessment prices are synthetic inputs. A production service would resolve prices from a trusted catalogue.
 
-Each key is scoped to one customer. Repeating a valid placement with a used key returns HTTP 409 `IDEMPOTENCY_CONFLICT` without creating a second order. Different customers can use the same key. Replay and payload comparison are future work. Use a new key only for a new order.
+### Retry an order safely
+
+Generate one key per intended order and keep it until the outcome is known. If the connection drops, resend the same POST body above as the same customer with the original header, for example `Idempotency-Key: 601d7241-8505-4549-9a46-a169de494a8b`. A new key places a separate order even when the items are identical.
+
+| Request                                         | Result                                                                                       |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| First committed placement                       | HTTP 201 with the order. The replay header is absent.                                        |
+| Same customer, key and normalized contents      | HTTP 200 with `Idempotency-Replayed: true`, the original ID and the current persisted order. |
+| Same customer and key, different valid contents | HTTP 409 `IDEMPOTENCY_CONFLICT`. The original order is unchanged.                            |
+| Different customer using that key               | Independent placement under the authenticated customer.                                      |
+| Retry after a rolled-back placement             | The key is still available. A valid request can return 201.                                  |
+
+For example, retrying the sample with the same key after success returns the same ₹450 order. Changing the first quantity from 2 to 3 under that key returns the following error.
+
+```json
+{
+  "error": {
+    "code": "IDEMPOTENCY_CONFLICT",
+    "message": "This idempotency key has already been used with a different request."
+  }
+}
+```
+
+Keys are case-sensitive after trimming surrounding HTTP whitespace. JSON property order, UUID case, equivalent numeric spellings and outer spaces on names and addresses do not change a new order's fingerprint. Item sequence matters. See [Architecture](ARCHITECTURE.md#order-idempotency) for compatibility with previously stored UUID spellings.
+
+PostgreSQL permits only one committed order for a customer and key, even across simultaneous requests and separate app instances. A retry still requires valid customer authentication. It works after restaurant deactivation and reflects the latest order and payment status. It never adds items or history to the original order.
 
 ### Retrieve an order
 
@@ -370,6 +397,8 @@ tests/
   config/evaluation.test.ts  Evaluation flag parsing
   infra/evaluation.test.ts   Provisioning, identity, rollback and enabled OpenAPI
   infra/orders.test.ts       Authenticated order contracts and transaction rollback
+  infra/order-concurrency.test.ts PostgreSQL races, separate pools and restarts
+  unit/order.fingerprint.test.ts Normalization and previous hash compatibility
   unit/orders.test.ts        Monetary limits, validation and public order JSON
   smoke/orders.mjs           Compiled HTTP flow against isolated services
   infra/auth.fixtures.ts     Isolated test identities and cleanup
@@ -401,3 +430,4 @@ tsconfig.build.json          Application-only build
 - Codex assisted with test-first authentication development, Argon2id and JWT configuration, customer registration, login, profile retrieval, role checks, documentation and local verification.
 - Codex wrote and ran tests for evaluation actors and OpenAPI, implemented bulk provisioning and Swagger UI, checked the compiled app and browser UI, measured one local provisioning request and updated the documentation.
 - Codex wrote tests before implementing order creation and retrieval, added decimal validation, transactional writes and access checks, updated OpenAPI and ran an automated compiled-app smoke test using synthetic actors.
+- Codex wrote failing replay tests, implemented customer-scoped PostgreSQL replay and deterministic fingerprints, updated the smoke test and API documentation, and repeated the concurrent placement tests using isolated services.

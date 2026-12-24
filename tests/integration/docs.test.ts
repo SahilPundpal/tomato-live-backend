@@ -58,6 +58,14 @@ it('validates the default OpenAPI document and protects me and both order operat
             },
           ],
           responses: {
+            200: {
+              headers: {
+                'Idempotency-Replayed': {
+                  schema: { type: 'boolean', example: true },
+                },
+              },
+              content: { 'application/json': { example: { total: 450 } } },
+            },
             201: {
               content: {
                 'application/json': {
@@ -69,7 +77,19 @@ it('validates the default OpenAPI document and protects me and both order operat
                 },
               },
             },
-            409: {},
+            409: {
+              content: {
+                'application/json': {
+                  example: {
+                    error: {
+                      code: 'IDEMPOTENCY_CONFLICT',
+                      message:
+                        'This idempotency key has already been used with a different request.',
+                    },
+                  },
+                },
+              },
+            },
           },
         },
       },

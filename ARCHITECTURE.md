@@ -63,11 +63,31 @@ The serializer returns the selected order and item fields in snake_case. Custome
 ## Order placement
 
 1. `POST /api/orders` requires an authenticated CUSTOMER. The application takes `customerId` from the verified identity. The controller checks the distinct HTTP headers for a single printable key of up to 128 characters. It rejects comma-joined values. Strict Zod schemas whitelist the restaurant profile UUID, 1–100 items, coordinates and address.
-2. Before opening a transaction, the service computes the total, fingerprints the validated body with SHA-256 and allocates UUIDs. Item UUIDs are sorted before assignment in submission order. Reading by ascending ID reproduces that order without a position column.
+2. Before opening a transaction, the service validates the total, computes the fingerprint and looks up the customer and key. Only a new placement allocates UUIDs. Item UUIDs are sorted before assignment in submission order. Reading by ascending ID reproduces that order without a position column.
 3. A single interactive Prisma transaction uses a parameterized PostgreSQL query with `FOR SHARE` on the restaurant and its user. Shared locks allow simultaneous placements and prevent concurrent deactivation of those rows until commit. An unknown profile produces 404. An inactive profile, inactive user or incompatible user role produces 409.
 4. The transaction inserts the PLACED order with PENDING payment, bulk inserts its items, records the initial change from null to PLACED by the authenticated customer, and inserts the idempotency record. It reads back persisted values using the same projection as retrieval. The controller returns 201 after commit. Failures roll back all writes. Placement creates no payment event, assignment, offer or dispatch outbox event.
 
-The database unique index on `(customer_id, key)` permits the same key across customers. Only a Prisma P2002 matching that constraint during the key insert becomes `IDEMPOTENCY_CONFLICT` (409). A losing transaction rolls back even if its order and items have already been inserted. Other database failures use a generic 500. The stored hash is provisional. This stage does not compare payloads or replay a prior response.
+## Order idempotency
+
+### Request fingerprint
+
+The SHA-256 input is a JSON projection of the validated request in fixed field order. It includes the lowercase restaurant UUID, each item's trimmed name, quantity and Decimal-normalized numeric price in submitted order, latitude, longitude and trimmed address. JSON preserves field boundaries. Coordinates retain their validated precision even if PostgreSQL later rounds them to six decimal places. The digest excludes headers, the key, JWTs, generated IDs and timestamps. Only the 64-character hex digest is stored for comparison.
+
+The projection preserves the previous Zod output order and JSON number format, so existing lowercase UUID hashes still match. Earlier placements could preserve uppercase or mixed-case restaurant UUIDs in the digest. On a mismatch the service also checks the submitted spelling and an uppercase spelling. Older mixed-case IDs may require their exact original spelling because the stored UUID loses case and the raw body was never retained. New placements always normalize the UUID. No migration or hash rewrite is required.
+
+### Lookup and replay
+
+After authentication and validation, a lookup by `(customer_id, key)` finds the original order ID and request digest. A different digest produces 409 `IDEMPOTENCY_CONFLICT`. For a match, the service loads the order by both ID and authenticated customer ID, using the same ordered item selection and POST serializer. The second read keeps conflicts cheap and enforces ownership independently of the composite foreign key. A missing or inconsistent reference fails closed with a generic 500.
+
+A match returns 200 and `Idempotency-Replayed: true`. The initial 201 omits the header. A replay returns the original resource in its current state, so later order and payment changes remain visible. It bypasses new-placement availability checks, performs no writes and requires an active authenticated customer. Historical HTTP responses are never stored.
+
+### Competing requests and failure recovery
+
+The initial read avoids new writes on ordinary retries. When simultaneous requests both miss, the unique index `idempotency_records_customer_id_key_key` decides which transaction commits. A loser rolls back its order, items and history before the service queries the shared client again. Only Prisma P2002 for `IdempotencyRecord` with that index or the exact `customer_id`, `key` field pair triggers duplicate recovery. The winning record determines 200 or 409. An unrelated constraint failure or a collision without a visible winner remains a server error. A restaurant becoming unavailable between the initial lookup and placement also prompts one fresh lookup in case a matching order just committed.
+
+Contenders can perform redundant work before rollback. Shared restaurant locks allow other orders to proceed, and the recovery path never loops or waits on an application timer. If no transaction commits, the key remains reusable. If a response is lost after commit, even a different app instance or restarted process can resolve the retry through PostgreSQL. Process-local locks or caches alone cannot coordinate separate pools or survive a restart.
+
+The integration tests synchronize real transactions before their first write, check PostgreSQL unique violations, count committed rows and exercise separate pools. These guarantees apply to order creation. Dispatch concurrency remains future work.
 
 ## Evaluation actor provisioning
 
@@ -153,9 +173,7 @@ The application must normalize and validate email, enforce role and profile comp
 
 These are design requirements for future services. The database enforces the row-level and uniqueness rules above. It does not execute these workflows.
 
-### Replay and lifecycle
-
-Future replay handling will define canonical hashing, compare the winning request after rollback and distinguish identical retries from changed payloads. Dedicated concurrent replay tests are pending.
+### Order lifecycle
 
 Only PLACED is implemented. The planned lifecycle is PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED, with separate cancellation rules. Acceptance will require verified payment success for the stored amount. Dispatch must wait until READY.
 

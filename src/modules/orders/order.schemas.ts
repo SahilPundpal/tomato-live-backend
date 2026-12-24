@@ -7,12 +7,7 @@ export const maxUnitPrice = 9999999.99;
 export const maxKeyLength = 128;
 export const keyPattern = /^[\x20-\x2b\x2d-\x7e]+$/; // Printable ASCII except comma (combined headers).
 export const keySchema = z.tuple([
-  z
-    .string()
-    .min(1)
-    .max(maxKeyLength)
-    .regex(keyPattern)
-    .refine((key) => key.trim().length > 0),
+  z.string().regex(keyPattern).trim().min(1).max(maxKeyLength),
 ]);
 export const orderIdSchema = z.uuid();
 

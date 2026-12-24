@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   Prisma,
@@ -7,11 +7,13 @@ import {
 } from '../../generated/prisma/client.js';
 import { ApiError } from '../../utils/apiError.js';
 import type { AuthIdentity } from '../auth/auth.service.js';
+import { matchesFingerprint, orderFingerprint } from './order.fingerprint.js';
 import { calculateTotal } from './order.money.js';
 import type { OrderInput } from './order.schemas.js';
 import { orderFields } from './order.serializer.js';
 
 const duplicateKey = z.object({
+  modelName: z.literal('IdempotencyRecord'),
   driverAdapterError: z.object({
     cause: z.object({
       constraint: z.union([
@@ -45,9 +47,26 @@ export async function createOrder(
   input: OrderInput,
 ) {
   const total = calculateTotal(input.items);
-  const requestHash = createHash('sha256')
-    .update(JSON.stringify(input))
-    .digest('hex');
+  const requestHash = orderFingerprint(input);
+  async function replay() {
+    const record = await prisma.idempotencyRecord.findUnique({
+      where: { customerId_key: { customerId, key } },
+      select: { orderId: true, requestHash: true },
+    });
+    if (!record) return null;
+    if (!matchesFingerprint(record.requestHash, input, requestHash)) {
+      throw new ApiError('IDEMPOTENCY_CONFLICT');
+    }
+    // A missing or mismatched reference is an internal error, never a new order.
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id_customerId: { id: record.orderId, customerId } },
+      select: orderFields,
+    });
+    return { order, replayed: true };
+  }
+
+  const existing = await replay();
+  if (existing) return existing;
   const orderId = randomUUID();
   // No position column exists. Assign ascending UUIDs in submission order
   // so both reads can use the same deterministic ordering without a migration.
@@ -59,52 +78,58 @@ export async function createOrder(
     quantity: item.quantity,
     unitPrice: new Prisma.Decimal(item.unit_price),
   }));
-  return prisma.$transaction(async (tx) => {
-    await checkRestaurant(tx, input.restaurant_id);
-    await tx.order.create({
-      data: {
-        id: orderId,
-        customerId,
-        restaurantId: input.restaurant_id,
-        status: 'PLACED',
-        paymentStatus: 'PENDING',
-        total,
-        deliveryLatitude: input.delivery_location.lat,
-        deliveryLongitude: input.delivery_location.lng,
-        deliveryAddress: input.delivery_address,
-      },
-      select: { id: true },
-    });
-    await tx.orderItem.createMany({ data: items });
-    await tx.orderStatusHistory.create({
-      data: {
-        orderId,
-        fromStatus: null,
-        toStatus: 'PLACED',
-        changedByUserId: customerId,
-      },
-      select: { id: true },
-    });
-    try {
+  try {
+    const order = await prisma.$transaction(async (tx) => {
+      await checkRestaurant(tx, input.restaurant_id);
+      await tx.order.create({
+        data: {
+          id: orderId,
+          customerId,
+          restaurantId: input.restaurant_id,
+          status: 'PLACED',
+          paymentStatus: 'PENDING',
+          total,
+          deliveryLatitude: input.delivery_location.lat,
+          deliveryLongitude: input.delivery_location.lng,
+          deliveryAddress: input.delivery_address,
+        },
+        select: { id: true },
+      });
+      await tx.orderItem.createMany({ data: items });
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId,
+          fromStatus: null,
+          toStatus: 'PLACED',
+          changedByUserId: customerId,
+        },
+        select: { id: true },
+      });
       await tx.idempotencyRecord.create({
         data: { orderId, customerId, key, requestHash },
         select: { id: true },
       });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002' &&
-        duplicateKey.safeParse(error.meta).success
-      ) {
-        throw new ApiError('IDEMPOTENCY_CONFLICT');
-      }
-      throw error;
-    }
-    return tx.order.findUniqueOrThrow({
-      where: { id: orderId },
-      select: orderFields,
+      return tx.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: orderFields,
+      });
     });
-  });
+    return { order, replayed: false };
+  } catch (error) {
+    const collision =
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002' &&
+      duplicateKey.safeParse(error.meta).success;
+    // The winner might commit and the restaurant deactivate after our first read.
+    const unavailable =
+      error instanceof ApiError && error.code === 'RESTAURANT_UNAVAILABLE';
+    if (collision || unavailable) {
+      // $transaction has rolled back. Read the winner using the shared client.
+      const winner = await replay();
+      if (winner) return winner;
+    }
+    throw error;
+  }
 }
 
 export function orderReadScope(user: AuthIdentity): Prisma.OrderWhereInput {

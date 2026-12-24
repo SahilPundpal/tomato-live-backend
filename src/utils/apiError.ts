@@ -10,7 +10,10 @@ const errors = {
   RESTAURANT_NOT_FOUND: [404, 'Restaurant not found.'],
   RESTAURANT_UNAVAILABLE: [409, 'Restaurant unavailable.'],
   ORDER_NOT_FOUND: [404, 'Order not found.'],
-  IDEMPOTENCY_CONFLICT: [409, 'Idempotency-Key already used.'],
+  IDEMPOTENCY_CONFLICT: [
+    409,
+    'This idempotency key has already been used with a different request.',
+  ],
 } as const;
 
 export class ApiError extends Error {

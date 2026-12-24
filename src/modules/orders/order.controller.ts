@@ -14,13 +14,16 @@ export function createOrderHandler(prisma: PrismaClient): RequestHandler {
     if (!key.success) throw new ApiError('INVALID_IDEMPOTENCY_KEY');
     const input = orderSchema.safeParse(req.body);
     if (!input.success) throw new ApiError('VALIDATION_ERROR');
-    const order = await createOrder(
+    const { order, replayed } = await createOrder(
       prisma,
       req.user.id,
       key.data[0],
       input.data,
     );
-    res.status(201).json(serializeOrder(order, req.user.role, true));
+    if (replayed) res.set('Idempotency-Replayed', 'true');
+    res
+      .status(replayed ? 200 : 201)
+      .json(serializeOrder(order, req.user.role, true));
   };
 }
 

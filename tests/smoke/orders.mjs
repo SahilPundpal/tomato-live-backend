@@ -98,21 +98,44 @@ try {
       delivery_address: 'NIT Raipur, Chhattisgarh',
     },
   };
-  const placed = await (await call('/api/orders', 201, options)).json();
+  const first = await call('/api/orders', 201, options);
+  assert.equal(first.headers.get('Idempotency-Replayed'), null);
+  const placed = await first.json();
   assert.ok(z.uuid().safeParse(placed.id).success);
   assert.equal(placed.status, 'PLACED');
   assert.equal(placed.payment_status, 'PENDING');
   assert.equal(placed.total, 450);
+  const replay = await call('/api/orders', 200, options);
+  assert.equal(replay.headers.get('Idempotency-Replayed'), 'true');
+  assert.deepEqual(await replay.json(), placed);
+  const conflict = await call('/api/orders', 409, {
+    ...options,
+    body: { ...options.body, delivery_address: 'South Gate' },
+  });
+  assert.deepEqual(await conflict.json(), {
+    error: {
+      code: 'IDEMPOTENCY_CONFLICT',
+      message:
+        'This idempotency key has already been used with a different request.',
+    },
+  });
   const path = '/api/orders/' + placed.id;
   const read = await (await call(path, 200, { token: owner.token })).json();
   assert.deepEqual(read, { ...placed, updated_at: read.updated_at });
   assert.ok(z.iso.datetime().safeParse(read.updated_at).success);
   await call(path, 404, { token: other.token });
-  const duplicate = await (await call('/api/orders', 409, options)).json();
-  assert.equal(duplicate.error.code, 'IDEMPOTENCY_CONFLICT');
   const where = { customerId: owner.id };
   assert.equal(await prisma.order.count({ where }), 1);
   assert.equal(await prisma.idempotencyRecord.count({ where }), 1);
+  assert.equal(await prisma.orderItem.count({ where: { order: where } }), 2);
+  assert.equal(
+    await prisma.orderStatusHistory.count({ where: { order: where } }),
+    1,
+  );
+  assert.equal(
+    await prisma.dispatchOutbox.count({ where: { order: where } }),
+    0,
+  );
   console.log('One committed order, PLACED, PENDING, total 450');
 } finally {
   try {
