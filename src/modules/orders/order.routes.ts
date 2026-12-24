@@ -3,7 +3,11 @@ import { Role } from '../../generated/prisma/enums.js';
 import { authenticate } from '../../middleware/authenticate.js';
 import { requireRole } from '../../middleware/requireRole.js';
 import type { AuthDependencies } from '../auth/auth.service.js';
-import { createOrderHandler, getOrderHandler } from './order.controller.js';
+import {
+  createOrderHandler,
+  getOrderHandler,
+  statusHandler,
+} from './order.controller.js';
 import { orderReviver } from './order.schemas.js';
 
 export function orderRouter(auth: AuthDependencies) {
@@ -19,6 +23,13 @@ export function orderRouter(auth: AuthDependencies) {
     requireRole(Role.CUSTOMER),
     json({ strict: false, reviver: orderReviver }),
     createOrderHandler(auth.prisma),
+  );
+  router.post(
+    '/:id/status',
+    verify,
+    requireRole(Role.CUSTOMER, Role.RESTAURANT, Role.RIDER, Role.ADMIN),
+    json({ strict: false }),
+    statusHandler(auth.prisma),
   );
   router.get(
     '/:id',

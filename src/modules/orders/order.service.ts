@@ -81,7 +81,7 @@ export async function createOrder(
   try {
     const order = await prisma.$transaction(async (tx) => {
       await checkRestaurant(tx, input.restaurant_id);
-      await tx.order.create({
+      const placed = await tx.order.create({
         data: {
           id: orderId,
           customerId,
@@ -93,7 +93,7 @@ export async function createOrder(
           deliveryLongitude: input.delivery_location.lng,
           deliveryAddress: input.delivery_address,
         },
-        select: { id: true },
+        select: { createdAt: true },
       });
       await tx.orderItem.createMany({ data: items });
       await tx.orderStatusHistory.create({
@@ -102,6 +102,7 @@ export async function createOrder(
           fromStatus: null,
           toStatus: 'PLACED',
           changedByUserId: customerId,
+          createdAt: placed.createdAt,
         },
         select: { id: true },
       });

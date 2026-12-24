@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Prisma } from '../../generated/prisma/client.js';
+import { OrderStatus, Prisma } from '../../generated/prisma/client.js';
 
 export const maxItems = 100;
 export const maxAddressLength = 500;
@@ -19,6 +19,18 @@ function textField(max: number) {
     .min(1)
     .max(max);
 }
+
+export const maxReasonLength = 500;
+export const statusSchema = z
+  .strictObject({
+    status: z.enum(OrderStatus),
+    reason: textField(maxReasonLength).optional(),
+  })
+  .refine(
+    ({ status, reason }) =>
+      status === OrderStatus.CANCELLED || reason === undefined,
+  );
+export type StatusInput = z.infer<typeof statusSchema>;
 
 export const orderSchema = z.strictObject({
   restaurant_id: z.uuid(),

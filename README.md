@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement and permission-checked retrieval. Swagger UI documents these operations and the liveness and readiness checks. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Payment processing, order transitions, dispatch, tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval and status updates. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Payment webhooks, refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -105,9 +105,11 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, identical replay, conflicting reuse, retrieval, privacy and row counts. It cleans up only the rows belonging to its generated accounts, then closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It sets PAID and creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
+
+For status updates, run `npx vitest run tests/infra/status-concurrency.test.ts` with the same test services. The suite starts competing transactions before any acquire order locks. Run `npm test` for all 36 state pairs and validation rules without Docker.
 
 For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
@@ -246,6 +248,39 @@ Authorization: Bearer <token>
 HTTP 200 includes the placement fields and an ISO `updated_at` timestamp. The owning customer, active assigned rider and an administrator can see the complete order. The active owning restaurant receives the coordinates but no `delivery_address`. No role receives customer account details. An offer alone grants no access.
 
 Invalid input, keys, monetary precision, totals or UUIDs return 400. Missing or invalid authentication returns 401. Non-customer placement returns 403. An unknown restaurant returns 404 and an unavailable restaurant returns 409. Retrieval returns the same 404 `ORDER_NOT_FOUND` for missing and inaccessible orders. To check privacy, repeat the GET using the second customer's token.
+
+### Change an order's status
+
+Use the order ID and a token belonging to the appropriate actor. The following example uses the owning restaurant's token after payment.
+
+```http
+POST /api/orders/0fd8a970-2c53-4225-960e-1d296c97fb30/status
+Authorization: Bearer <restaurant token>
+Content-Type: application/json
+
+{ "status": "ACCEPTED" }
+```
+
+| Current status | Requested status | Who may act                                        | Effect                                                |
+| -------------- | ---------------- | -------------------------------------------------- | ----------------------------------------------------- |
+| PLACED         | ACCEPTED         | Owning active restaurant                           | Requires PAID, including zero-total orders            |
+| PLACED         | CANCELLED        | Owning customer, owning active restaurant or admin | Preserves payment status                              |
+| ACCEPTED       | READY            | Owning active restaurant                           | Records one pending ORDER_READY event                 |
+| ACCEPTED       | CANCELLED        | Owning active restaurant or admin                  | Preserves acceptance time and payment status          |
+| READY          | PICKED_UP        | Active assigned rider                              | Requires an accepted offer and open assignment        |
+| PICKED_UP      | DELIVERED        | Active assigned rider                              | Completes the assignment and releases one active slot |
+
+DELIVERED and CANCELLED are terminal. Customers can cancel only before acceptance. As a project policy, cancellation ends once the restaurant marks the order READY. Administrators can only cancel under the rules above. Cancellation never issues a refund. A cancellation may include an optional reason.
+
+```json
+{ "status": "CANCELLED", "reason": "Restaurant cannot fulfil the order" }
+```
+
+Status names are case-sensitive. A supplied reason must be nonblank, free of control characters and at most 500 characters after trimming. All other fields are rejected. The server sets timestamps and records the authenticated user's ID in history. The cancellation reason stays in storage.
+
+HTTP 200 returns the order directly with `id`, `status`, `total`, `updated_at` and applicable ISO fields such as `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at` or `cancelled_at`. The restaurant view omits the delivery address. GET and creation replay reflect committed changes. Repeating a status update returns 409. Use GET to check the result after an interrupted response.
+
+Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery until payment and assignment integrations exist. A READY event records work for future dispatch. No worker currently consumes it.
 
 ## Authentication
 
@@ -397,6 +432,11 @@ tests/
   config/evaluation.test.ts  Evaluation flag parsing
   infra/evaluation.test.ts   Provisioning, identity, rollback and enabled OpenAPI
   infra/orders.test.ts       Authenticated order contracts and transaction rollback
+  infra/order-status.test.ts Lifecycle, permissions, history and rollback
+  infra/status-concurrency.test.ts Concurrent transitions and workload release
+  infra/status.fixtures.ts   Isolated payment and assignment setup
+  infra/transaction-race.ts  Shared transaction synchronization for tests
+  unit/order.transitions.test.ts Transition matrix, roles and prerequisites
   infra/order-concurrency.test.ts PostgreSQL races, separate pools and restarts
   unit/order.fingerprint.test.ts Normalization and previous hash compatibility
   unit/orders.test.ts        Monetary limits, validation and public order JSON
@@ -431,3 +471,4 @@ tsconfig.build.json          Application-only build
 - Codex wrote and ran tests for evaluation actors and OpenAPI, implemented bulk provisioning and Swagger UI, checked the compiled app and browser UI, measured one local provisioning request and updated the documentation.
 - Codex wrote tests before implementing order creation and retrieval, added decimal validation, transactional writes and access checks, updated OpenAPI and ran an automated compiled-app smoke test using synthetic actors.
 - Codex wrote failing replay tests, implemented customer-scoped PostgreSQL replay and deterministic fingerprints, updated the smoke test and API documentation, and repeated the concurrent placement tests using isolated services.
+- Codex wrote the status tests and implementation, added payment and assignment checks, transactional history, READY events and capacity release, extended Swagger and the smoke test, and verified rollback and competing requests against isolated PostgreSQL.

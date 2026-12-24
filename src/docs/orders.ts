@@ -5,6 +5,7 @@ import {
   keyPattern,
   maxKeyLength,
   maxItems,
+  maxReasonLength,
   maxUnitPrice,
   maxAddressLength,
 } from '../modules/orders/order.schemas.js';
@@ -70,6 +71,78 @@ const result = {
   },
   created_at: timestamp,
 } satisfies Record<string, API.SchemaObject>;
+const lifecycle = {
+  accepted_at: timestamp,
+  ready_at: timestamp,
+  picked_up_at: timestamp,
+  delivered_at: timestamp,
+  cancelled_at: timestamp,
+};
+const targets = Object.values(OrderStatus).filter(
+  (status) => status !== 'PLACED',
+);
+const statusExamples = Object.fromEntries(
+  targets.map((status) => [
+    status,
+    {
+      value:
+        status === 'CANCELLED'
+          ? { status, reason: 'Restaurant cannot fulfil the order' }
+          : { status },
+    },
+  ]),
+);
+const accepted = {
+  ...placed,
+  payment_status: 'PAID',
+  accepted_at: '2026-12-23T12:02:00.000Z',
+};
+const ready = { ...accepted, ready_at: '2026-12-23T12:15:00.000Z' };
+const pickedUp = { ...ready, picked_up_at: '2026-12-23T12:18:00.000Z' };
+const deliveredAt = '2026-12-23T12:32:00.000Z';
+const cancelledAt = '2026-12-23T12:03:00.000Z';
+const statusResults = {
+  ACCEPTED: {
+    value: {
+      ...accepted,
+      delivery_address: undefined,
+      status: 'ACCEPTED',
+      updated_at: accepted.accepted_at,
+    },
+  },
+  READY: {
+    value: {
+      ...ready,
+      delivery_address: undefined,
+      status: 'READY',
+      updated_at: ready.ready_at,
+    },
+  },
+  PICKED_UP: {
+    value: {
+      ...pickedUp,
+      status: 'PICKED_UP',
+      updated_at: pickedUp.picked_up_at,
+    },
+  },
+  DELIVERED: {
+    value: {
+      ...pickedUp,
+      status: 'DELIVERED',
+      delivered_at: deliveredAt,
+      updated_at: deliveredAt,
+    },
+  },
+  CANCELLED: {
+    value: {
+      ...accepted,
+      delivery_address: undefined,
+      status: 'CANCELLED',
+      cancelled_at: cancelledAt,
+      updated_at: cancelledAt,
+    },
+  },
+};
 export const orderSchemas = {
   OrderItem: object({
     name: text(150),
@@ -84,8 +157,32 @@ export const orderSchemas = {
     },
   }),
   CreateOrderRequest: { ...object(input), example },
-  CreatedOrder: object(result),
-  Order: object({ ...result, updated_at: timestamp }, [
+  OrderStatusRequest: {
+    oneOf: [
+      object({
+        status: {
+          type: 'string',
+          enum: Object.values(OrderStatus).filter((s) => s !== 'CANCELLED'),
+        },
+      }),
+      object(
+        {
+          status: { type: 'string', enum: ['CANCELLED'] },
+          reason: {
+            type: 'string',
+            minLength: 1,
+            maxLength: maxReasonLength,
+            pattern: '\\S',
+            description:
+              'Optional, trimmed and nonblank. Control characters are rejected.',
+          },
+        },
+        ['status'],
+      ),
+    ],
+  } satisfies API.SchemaObject,
+  CreatedOrder: object({ ...result, ...lifecycle }, Object.keys(result)),
+  Order: object({ ...result, ...lifecycle, updated_at: timestamp }, [
     ...Object.keys(result).filter((key) => key !== 'delivery_address'),
     'updated_at',
   ]),
@@ -165,6 +262,68 @@ export const orderPaths: API.PathsObject = {
               code: 'IDEMPOTENCY_CONFLICT',
               message:
                 'This idempotency key has already been used with a different request.',
+            },
+          },
+        ),
+      },
+    },
+  },
+  '/api/orders/{id}/status': {
+    post: {
+      tags: ['Orders'],
+      summary: 'Change the status of an order',
+      description: [
+        'Requires an active account and the appropriate active profile. PLACED is the initial state only. Repeating or skipping a step returns 409.',
+        '',
+        '| From | To | Authorized actor and conditions |',
+        '| --- | --- | --- |',
+        '| PLACED | ACCEPTED | Owning restaurant, payment PAID even for zero totals |',
+        '| PLACED | CANCELLED | Owning customer, owning restaurant or admin |',
+        '| ACCEPTED | READY | Owning restaurant. Records one pending ORDER_READY event |',
+        '| ACCEPTED | CANCELLED | Owning restaurant or admin |',
+        '| READY | PICKED_UP | Assigned rider with an accepted offer and open assignment |',
+        '| PICKED_UP | DELIVERED | Same assigned rider. Completes the assignment and releases one slot |',
+        '',
+        'DELIVERED and CANCELLED are terminal. Cancellation preserves payment status. Only cancellation accepts a reason. Restaurant responses omit delivery_address.',
+      ].join('\n'),
+      security: [{ bearerAuth: [] }],
+      parameters: [{ in: 'path', name: 'id', required: true, schema: id }],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': {
+            schema: ref('OrderStatusRequest'),
+            examples: statusExamples,
+          },
+        },
+      },
+      responses: {
+        ...inputErrors,
+        200: {
+          description: 'Committed order with lifecycle timestamps.',
+          content: {
+            'application/json': {
+              schema: ref('Order'),
+              examples: statusResults,
+            },
+          },
+        },
+        401: unauthorized,
+        403: response('Disallowed role.', 'ApiError', {
+          error: { code: 'FORBIDDEN', message: 'Access denied.' },
+        }),
+        404: response(
+          'Unknown or inaccessible order, inactive profile or missing confirmed assignment.',
+          'ApiError',
+          { error: { code: 'ORDER_NOT_FOUND', message: 'Order not found.' } },
+        ),
+        409: response(
+          'INVALID_ORDER_TRANSITION, PAYMENT_REQUIRED or RIDER_WORKLOAD_CONFLICT.',
+          'ApiError',
+          {
+            error: {
+              code: 'INVALID_ORDER_TRANSITION',
+              message: 'The requested order status transition is not allowed.',
             },
           },
         ),

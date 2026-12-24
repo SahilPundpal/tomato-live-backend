@@ -82,6 +82,11 @@ it('serializes exact persisted values as public JSON numbers and ISO times', () 
       deliveryAddress: 'A',
       createdAt: now,
       updatedAt: now,
+      acceptedAt: null,
+      readyAt: null,
+      pickedUpAt: null,
+      deliveredAt: null,
+      cancelledAt: null,
     },
     'CUSTOMER',
   );

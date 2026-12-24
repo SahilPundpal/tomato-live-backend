@@ -1,14 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createApp } from '../../src/app.js';
 import { createDatabase } from '../../src/config/database.js';
 import { parseEnv } from '../../src/config/env.js';
-import {
-  Prisma,
-  type PrismaClient,
-} from '../../src/generated/prisma/client.js';
+import type { PrismaClient } from '../../src/generated/prisma/client.js';
+import { race } from './transaction-race.js';
 import { issueToken } from '../../src/utils/jwt.js';
 import { authFixtures } from './auth.fixtures.js';
 
@@ -97,70 +95,6 @@ async function verifyRows(ids: string[], customers = customerIds) {
     expect(row.payments).toHaveLength(0);
   }
   return rows;
-}
-
-// Every participant must open a real transaction before any participant can write.
-// This forces all initial lookups to miss. No SQL or constraint result is simulated.
-async function race(
-  clients: PrismaClient[],
-  calls: ReturnType<typeof send>[],
-  expectedCollisions: number,
-) {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let arrivals = 0;
-  const collisions: string[] = [];
-  let timedOut = false;
-  const deadline = setTimeout(() => {
-    timedOut = true;
-    release();
-  }, 6000);
-  const spies = clients.map((client) => {
-    const transaction = client.$transaction.bind(client);
-    return vi.spyOn(client, '$transaction').mockImplementation((run) =>
-      transaction(async (tx) => {
-        if (++arrivals === calls.length) {
-          clearTimeout(deadline);
-          release();
-        }
-        await gate;
-        try {
-          return await run(tx);
-        } catch (error) {
-          if (
-            error instanceof Prisma.PrismaClientKnownRequestError &&
-            error.code === 'P2002'
-          ) {
-            const metadata = z
-              .object({
-                modelName: z.string(),
-                driverAdapterError: z.object({
-                  cause: z.object({ originalCode: z.literal('23505') }),
-                }),
-              })
-              .safeParse(error.meta);
-            if (metadata.success) collisions.push(metadata.data.modelName);
-          }
-          throw error;
-        }
-      }),
-    );
-  });
-  try {
-    const results = await Promise.all(calls);
-    expect(timedOut).toBe(false);
-    expect(arrivals).toBe(calls.length);
-    expect(collisions).toEqual(
-      Array.from({ length: expectedCollisions }, () => 'IdempotencyRecord'),
-    );
-    return results;
-  } finally {
-    clearTimeout(deadline);
-    release();
-    for (const spy of spies) spy.mockRestore();
-  }
 }
 
 async function withInstance<T>(

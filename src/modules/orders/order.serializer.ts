@@ -11,6 +11,11 @@ export const orderFields = {
   deliveryAddress: true,
   createdAt: true,
   updatedAt: true,
+  acceptedAt: true,
+  readyAt: true,
+  pickedUpAt: true,
+  deliveredAt: true,
+  cancelledAt: true,
   items: {
     orderBy: { id: 'asc' },
     select: { name: true, quantity: true, unitPrice: true },
@@ -43,6 +48,11 @@ export function serializeOrder(
       ? {}
       : { delivery_address: order.deliveryAddress }),
     created_at: order.createdAt.toISOString(),
+    ...(order.acceptedAt && { accepted_at: order.acceptedAt.toISOString() }),
+    ...(order.readyAt && { ready_at: order.readyAt.toISOString() }),
+    ...(order.pickedUpAt && { picked_up_at: order.pickedUpAt.toISOString() }),
+    ...(order.deliveredAt && { delivered_at: order.deliveredAt.toISOString() }),
+    ...(order.cancelledAt && { cancelled_at: order.cancelledAt.toISOString() }),
     ...(created ? {} : { updated_at: order.updatedAt.toISOString() }),
   };
 }

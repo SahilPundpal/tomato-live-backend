@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement and order retrieval use the shared database module. Order transitions, payments, queue workers, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval and status transitions use the shared database module. Payment webhooks, refunds, rider assignment APIs, dispatch workers, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -13,7 +13,7 @@ flowchart LR
     Ready --> Redis[(Redis)]
     App --> Auth[Authentication]
     Auth --> Prisma
-    App --> Orders[Order placement and retrieval]
+    App --> Orders[Order placement, retrieval and transitions]
     Orders --> Prisma
     App --> Evaluation[Optional evaluation actors]
     Evaluation --> Prisma
@@ -58,7 +58,7 @@ Evaluation actors have a null password hash and use the same token issuer. Passw
 
 `GET /api/orders/:id` authenticates the caller and validates the UUID. The service combines it with the Prisma predicate from `orderReadScope`. A customer must match `customerId`. A restaurant must own the active profile matching `restaurantId`. A rider must own the active profile linked through the order's assignment. An offer alone is insufficient. Only ADMIN has an unrestricted read predicate. A missing profile, inactive profile, inaccessible order or unknown order produces the same 404. Inactive user accounts fail authentication with 401.
 
-The serializer returns the selected order and item fields in snake_case. Customers, assigned riders and administrators see the delivery address. Restaurants receive delivery coordinates without the address. Responses exclude account details, payment events, internal IDs for line items and idempotency data. Both routes disable caching. Future write operations will need their own permission checks in addition to resource visibility.
+The serializer returns selected order and item fields in snake_case. Customers, assigned riders and administrators see the delivery address. Restaurants receive delivery coordinates without the address. Responses exclude account details, payment events, internal IDs for line items, cancellation reasons and idempotency data. Order routes disable caching. Status changes require action permissions in addition to resource visibility.
 
 ## Order placement
 
@@ -108,7 +108,7 @@ One HTTP POST to the compiled production-mode server on Windows 11 with Node.js 
 
 The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication and orders are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
 
-`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and both order operations declare Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
+`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and all three order operations declare Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
 
 ## Relationships
 
@@ -169,17 +169,48 @@ The application must normalize and validate email, enforce role and profile comp
 - Order items, payment events and history support order lookups. History and payment indexes include creation time. Support logs index delay reason and time.
 - Partial indexes cover due pending outbox events and expired processing leases. Event IDs provide deterministic tie breakers for scheduling.
 
-## Planned transactions
+## Order lifecycle
 
-These are design requirements for future services. The database enforces the row-level and uniqueness rules above. It does not execute these workflows.
+```mermaid
+stateDiagram-v2
+    [*] --> PLACED
+    PLACED --> ACCEPTED : Owning restaurant, PAID
+    PLACED --> CANCELLED : Owner, restaurant or admin
+    ACCEPTED --> CANCELLED : Restaurant or admin
+    ACCEPTED --> READY : Owning restaurant
+    READY --> PICKED_UP : Assigned rider
+    PICKED_UP --> DELIVERED : Assigned rider
+    DELIVERED --> [*]
+    CANCELLED --> [*]
+```
 
-### Order lifecycle
+`POST /api/orders/:id/status` authenticates first, validates the UUID and strict JSON body, then checks the requested action against the caller's role. A forbidden role gets 403 regardless of order existence. PLACED is a recognized state but never a legal destination. Missing or inaccessible resources return 404. The policy in `order.transitions.ts` rejects skipped, reversed, repeated and terminal transitions with 409. A customer may cancel only their own PLACED order. The restaurant and admin cancellation window closes at READY. The optional reason is stored only on cancellation.
 
-Only PLACED is implemented. The planned lifecycle is PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED, with separate cancellation rules. Acceptance will require verified payment success for the stored amount. Dispatch must wait until READY.
+### Transaction and lock order
+
+1. The status service opens an interactive Prisma transaction and uses a parameterized PostgreSQL `SELECT ... FOR UPDATE` on the order. After waiting it reads the current state with the role-specific ownership predicate. A competing action must evaluate the newly committed state. Independent application processes share this protection.
+2. Recheck the active user and role under a shared lock. For a restaurant, also protect the active owned profile with a shared lock. For a rider, lock the matching assignment for update and its accepted offer for share, then lock the active rider for update. The composite foreign key binds all three offer, order and rider IDs. A pending offer has no authority. An accepted offer remains evidence of confirmation after the original response deadline.
+3. Check transition eligibility and prerequisites. The database must show PAID for acceptance even at a total of zero. Clients cannot set payment or timestamps. A completed assignment cannot authorize a new pickup or delivery. A repeated delivery by the original rider returns 409.
+4. Sample the PostgreSQL clock after lock acquisition, keeping the value at least as recent as prior lifecycle and payment times and advancing `updatedAt` by at least one millisecond. Set only the destination timestamp and applicable cancellation reason. Append one history row with the previous state, destination, authenticated User UUID and the same timestamp. Initial placement uses the order's creation timestamp.
+5. Apply any READY or delivery effects below before committing. A failed write rolls everything back. GET and idempotent placement replay use the same projection, including populated lifecycle timestamps. The transaction contains no network calls to other services, Redis or job publishers.
+
+Future payment and dispatch writers should lock the order first and follow the same relative order for related assignment, offer and rider records. Locking serializes competitors for the same order and deliveries for one rider, while unrelated orders can progress independently. The trade-off is additional database reads and potential lock waits. Test barriers run before exclusive locks to avoid making competitors wait for one another while holding the target row.
+
+### READY and delivery effects
+
+Only ACCEPTED → READY inserts an `ORDER_READY` outbox row with PENDING status, zero attempts and an availability time for immediate processing. The transition lock and state check admit one initial event, leaving room for future redispatch events. The transaction records durable intent. It never selects a rider or publishes a job.
+
+Pickup requires an open assignment and leaves workload unchanged. Delivery compares the locked rider's active count with their open assignment count. A mismatch returns 409 and rolls back the transition. Guarded updates set `completedAt` once, matching `deliveredAt`, and decrement a positive active count once. Both must affect one row. Reservations and other assignments are preserved. The next delivery waiting on the rider sees the previous commit before recounting.
+
+### Integration boundaries
+
+The application currently has no public way to mark payment successful or create assignments. Tests supply PAID, an accepted offer, an open assignment and the initial workload increment through isolated fixtures. A future signed payment webhook must verify the amount and never reopen a cancelled order. Cancellation preserves payment history and status. Refund processing is outside this stage.
+
+## Planned dispatch work
 
 ### Outbox and dispatch recovery
 
-1. When an order becomes READY, write its status, history and outbox event atomically.
+1. Start from committed READY outbox events produced by the status service.
 2. Claim due pending rows or expired processing leases in a short transaction using row locks and `SKIP LOCKED`. Increment attempts and set a lease expiry. Commit before calling the queue.
 3. Use the event UUID as the stable job identity across retries. Each legitimate redispatch creates a new event UUID for the same order. A worker must recheck durable state because a crash after publishing can deliver a job twice.
 4. Complete the claim conditionally on its attempt and lease so a stale worker cannot overwrite a newer claim. Clear the lease, set the processing timestamp on success, or schedule a retry with backoff. Store only a short sanitized error code or summary. Mark exhausted retries FAILED for review.
@@ -190,7 +221,7 @@ Use a consistent locking order for the order, rider and offer rows in all compet
 
 1. Confirm that the order is still eligible and unassigned. Reserve capacity only if active plus reserved is below capacity. Increment the reservation counter and insert the pending offer together, using a 30-second window.
 2. Accept only a pending offer owned by the authenticated rider before its deadline. Check the current database clock after locking, the reservation, rider availability, capacity and absence of another assignment. Mark the offer accepted, create the matching assignment and convert one reservation to one active slot atomically.
-3. Expiry, rejection and cancellation must conditionally change a still-pending offer and release its reservation exactly once. Post-assignment cancellation or delivery must complete the assignment and release the active slot in the same transaction as the order change.
+3. Expiry, rejection and cancellation must conditionally change a still-pending offer and release its reservation exactly once. The status service already releases active capacity on delivery. The current order policy disallows cancellation after READY.
 4. Two active deliveries can share one rider within capacity. Route compatibility and batching policy remain application decisions.
 
 Counter checks protect the numeric bounds. They cannot reconcile counters with rows in other tables. The offer indexes alone permit one pending and one accepted row simultaneously. Future dispatch must check the assignment and order state before creating another offer. These guarantees require transactional services and later race tests.

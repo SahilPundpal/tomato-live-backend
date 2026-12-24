@@ -59,7 +59,9 @@ try {
     await (await call('/openapi.json', 200)).json(),
   );
   assert.ok(
-    spec.paths['/api/orders']?.post && spec.paths['/api/orders/{id}']?.get,
+    spec.paths['/api/orders']?.post &&
+      spec.paths['/api/orders/{id}']?.get &&
+      spec.paths['/api/orders/{id}/status']?.post,
   );
   console.log(
     'Validated OpenAPI',
@@ -72,7 +74,7 @@ try {
   const actors = await (
     await call('/api/eval/actors', 200, {
       body: {
-        riders: 0,
+        riders: 1,
         restaurants: 1,
         customers: 2,
         rider_capacity: 2,
@@ -80,11 +82,16 @@ try {
       },
     })
   ).json();
-  for (const actor of [...actors.customers, ...actors.restaurants]) {
+  for (const actor of [
+    ...actors.customers,
+    ...actors.restaurants,
+    ...actors.riders,
+  ]) {
     subjects.push((await verifyToken(actor.token, jwt)).sub);
   }
   const [owner, other] = actors.customers;
   const restaurant = actors.restaurants[0];
+  const rider = actors.riders[0];
   const options = {
     token: owner.token,
     key: randomUUID(),
@@ -137,6 +144,117 @@ try {
     0,
   );
   console.log('One committed order, PLACED, PENDING, total 450');
+
+  async function transition(actor, status) {
+    const res = await call(path + '/status', 200, {
+      token: actor.token,
+      body: { status },
+    });
+    const order = await res.json();
+    assert.equal(order.id, placed.id);
+    assert.equal(order.status, status);
+    assert.equal(order.total, 450);
+    assert.equal(order.payment_status, 'PAID');
+    if (actor === restaurant) assert.ok(!('delivery_address' in order));
+    console.log('Confirmed', status);
+    return order;
+  }
+  const unpaid = await call(path + '/status', 409, {
+    token: restaurant.token,
+    body: { status: 'ACCEPTED' },
+  });
+  assert.equal((await unpaid.json()).error.code, 'PAYMENT_REQUIRED');
+  // Only these isolated database fixtures stand in for payment and dispatch.
+  const orderId = placed.id;
+  await prisma.order.update({
+    where: { id: orderId },
+    data: { paymentStatus: 'PAID', paidAt: new Date() },
+  });
+  await transition(restaurant, 'ACCEPTED');
+  await transition(restaurant, 'READY');
+  assert.equal(
+    await prisma.dispatchOutbox.count({
+      where: {
+        orderId,
+        eventType: 'ORDER_READY',
+        status: 'PENDING',
+        attempts: 0,
+      },
+    }),
+    1,
+  );
+  assert.equal(await prisma.assignment.count({ where: { orderId } }), 0);
+  const riderId = rider.id;
+  await prisma.$transaction(async (tx) => {
+    const offer = await tx.riderOffer.create({
+      data: {
+        orderId,
+        riderId,
+        status: 'ACCEPTED',
+        respondedAt: new Date(),
+        expiresAt: new Date(Date.now() + 30000),
+      },
+    });
+    await tx.assignment.create({
+      data: { orderId, riderId, offerId: offer.id },
+    });
+    await tx.rider.update({
+      where: { id: riderId },
+      data: { activeOrderCount: { increment: 1 } },
+    });
+  });
+  await transition(rider, 'PICKED_UP');
+  const delivered = await transition(rider, 'DELIVERED');
+  const assignment = await prisma.assignment.findUniqueOrThrow({
+    where: { orderId },
+  });
+  assert.equal(assignment.completedAt?.toISOString(), delivered.delivered_at);
+  assert.equal(
+    (await prisma.rider.findUniqueOrThrow({ where: { id: riderId } }))
+      .activeOrderCount,
+    0,
+  );
+  assert.deepEqual(
+    await (await call(path, 200, { token: owner.token })).json(),
+    delivered,
+  );
+  const retry = await call('/api/orders', 200, options);
+  assert.equal(retry.headers.get('Idempotency-Replayed'), 'true');
+  const current = await retry.json();
+  assert.equal(current.id, orderId);
+  assert.equal(current.status, 'DELIVERED');
+  assert.equal(current.payment_status, 'PAID');
+  assert.equal(await prisma.order.count({ where }), 1);
+  assert.equal(await prisma.orderItem.count({ where: { orderId } }), 2);
+  assert.equal(await prisma.idempotencyRecord.count({ where }), 1);
+  assert.equal(
+    await prisma.orderStatusHistory.count({ where: { orderId } }),
+    5,
+  );
+  assert.equal(await prisma.dispatchOutbox.count({ where: { orderId } }), 1);
+  const separate = await (
+    await call('/api/orders', 201, { ...options, key: randomUUID() })
+  ).json();
+  const cancellation = await call(
+    '/api/orders/' + separate.id + '/status',
+    200,
+    {
+      token: owner.token,
+      body: { status: 'CANCELLED', reason: 'Change of plans' },
+    },
+  );
+  const cancelled = await cancellation.json();
+  assert.equal(cancelled.status, 'CANCELLED');
+  assert.equal(cancelled.payment_status, 'PENDING');
+  assert.equal(
+    await prisma.orderStatusHistory.count({ where: { orderId: separate.id } }),
+    2,
+  );
+  assert.equal(
+    await prisma.dispatchOutbox.count({ where: { orderId: separate.id } }),
+    0,
+  );
+  console.log('Delivered and replayed once, separate cancellation verified');
 } finally {
   try {
     await new Promise((resolve, reject) =>
@@ -146,11 +264,15 @@ try {
       const users = { in: subjects };
       const where = { customerId: users };
       await prisma.$transaction([
+        prisma.assignment.deleteMany({ where: { order: where } }),
+        prisma.riderOffer.deleteMany({ where: { order: where } }),
+        prisma.dispatchOutbox.deleteMany({ where: { order: where } }),
         prisma.idempotencyRecord.deleteMany({ where }),
         prisma.orderStatusHistory.deleteMany({ where: { order: where } }),
         prisma.orderItem.deleteMany({ where: { order: where } }),
         prisma.order.deleteMany({ where }),
         prisma.restaurant.deleteMany({ where: { userId: users } }),
+        prisma.rider.deleteMany({ where: { userId: users } }),
         prisma.user.deleteMany({ where: { id: users } }),
       ]);
       assert.equal(await prisma.user.count({ where: { id: users } }), 0);

@@ -10,6 +10,15 @@ const errors = {
   RESTAURANT_NOT_FOUND: [404, 'Restaurant not found.'],
   RESTAURANT_UNAVAILABLE: [409, 'Restaurant unavailable.'],
   ORDER_NOT_FOUND: [404, 'Order not found.'],
+  INVALID_ORDER_TRANSITION: [
+    409,
+    'The requested order status transition is not allowed.',
+  ],
+  PAYMENT_REQUIRED: [409, 'The order must be paid before acceptance.'],
+  RIDER_WORKLOAD_CONFLICT: [
+    409,
+    'Rider workload is inconsistent with active assignments.',
+  ],
   IDEMPOTENCY_CONFLICT: [
     409,
     'This idempotency key has already been used with a different request.',

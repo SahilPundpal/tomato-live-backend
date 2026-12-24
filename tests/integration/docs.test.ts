@@ -29,7 +29,7 @@ it('serves Swagger HTML and local UI assets with same-origin initialization', as
   }
 });
 
-it('validates the default OpenAPI document and protects me and both order operations', async () => {
+it('validates the default OpenAPI document and protects me and all order operations', async () => {
   const res = await request(app)
     .get('/openapi.json')
     .expect(200)
@@ -107,6 +107,21 @@ it('validates the default OpenAPI document and protects me and both order operat
           responses: { 200: {}, 404: {} },
         },
       },
+      '/api/orders/{id}/status': {
+        post: {
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { format: 'uuid' },
+            },
+          ],
+          requestBody: { required: true },
+          responses: { 200: {}, 400: {}, 401: {}, 403: {}, 404: {}, 409: {} },
+        },
+      },
     },
   });
   expect(Object.keys(spec.paths ?? {}).sort()).toEqual([
@@ -115,6 +130,7 @@ it('validates the default OpenAPI document and protects me and both order operat
     '/api/auth/register',
     '/api/orders',
     '/api/orders/{id}',
+    '/api/orders/{id}/status',
     '/health',
     '/ready',
   ]);
