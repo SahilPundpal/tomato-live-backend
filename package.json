@@ -17,7 +17,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run --exclude=tests/infra/**",
     "test:watch": "vitest --watch --exclude=tests/infra/**",
-    "test:infra": "vitest run tests/infra",
+    "test:infra": "vitest run tests/infra --maxWorkers=1",
     "test:smoke": "node --env-file-if-exists=.env tests/smoke/orders.mjs",
     "db:generate": "prisma generate",
     "db:validate": "prisma validate",

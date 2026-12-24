@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { afterAll, afterEach } from 'vitest';
+import { afterAll, afterEach, expect } from 'vitest';
 import { createApp } from '../../src/app.js';
 import { createDatabase } from '../../src/config/database.js';
 import { parseEnv } from '../../src/config/env.js';
@@ -59,20 +59,20 @@ export function authFixtures() {
   }
 
   afterEach(async () => {
-    const users = await prisma.user.findMany({
-      where: { email: { in: [...emails] } },
-      select: { id: true },
-    });
-    for (const { id } of users) {
-      await prisma.$transaction([
-        prisma.rider.deleteMany({ where: { userId: id } }),
-        prisma.restaurant.deleteMany({ where: { userId: id } }),
-        prisma.user.delete({ where: { id } }),
-      ]);
-    }
+    if (!emails.size) return;
+    const where = { email: { in: [...emails] } };
+    // Profile rows must go first. Restrict all three deletes to this test's identities.
+    await prisma.$transaction([
+      prisma.rider.deleteMany({ where: { user: where } }),
+      prisma.restaurant.deleteMany({ where: { user: where } }),
+      prisma.user.deleteMany({ where }),
+    ]);
     emails.clear();
   });
-  afterAll(() => database.close());
+  afterAll(async () => {
+    await database.close();
+    expect(database.pool.totalCount).toBe(0);
+  });
 
   return { app, prisma, jwt, auth, email, account, webhook };
 }

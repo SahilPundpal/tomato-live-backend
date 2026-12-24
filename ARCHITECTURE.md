@@ -134,6 +134,14 @@ Only authenticated bytes reach strict UTF-8 decoding, JSON parsing and Zod valid
 
 Deduplication lasts as long as the event records are retained and is independent of timestamp freshness, Redis and process memory. Rejecting replays with 409 means a sender that loses the success response must reconcile the order state. The mock protocol has no external settlement, failed-payment or refund integration. Cancellation that wins the lock first blocks payment. A permitted cancellation after payment preserves the event and PAID state without claiming a refund.
 
+### Verifying payment races and recovery
+
+The infrastructure suite uses one Vitest file worker. Each file can own a ten-connection pool and some scenarios open a second pool. Starting many files together can delay fixture setup beyond the test deadline and leave cleanup racing unfinished requests. The worker limit reduces that pressure without extending test or hook deadlines. Cleanup deletes only the current test's account profiles and users in one transaction after dependent order rows are removed. Each fixture closes its pool and checks that it drained.
+
+For simultaneous requests, the test harness opens the competing transactions before releasing any to acquire order locks. For payment versus cancellation or acceptance, both transactions reach the same lock function before the chosen leader acquires the row. It then lets the follower try the real PostgreSQL lock immediately. The leader continues without waiting for the follower. This exercises both commit orders without sleeps or production control endpoints.
+
+The restart test closes the original webhook pool and recreates the app and Prisma client in the same test process. A fresh signature for the committed ID still yields 409. Separate pools also compete for one payment. If the order update fails after the event insert, rollback frees the ID and retrying that exact event can succeed. These tests exercise local PostgreSQL coordination and do not simulate a host crash or external provider settlement.
+
 ## Evaluation actor provisioning
 
 The server passes the parsed `ENABLE_EVAL_ENDPOINTS` flag into the application factory. The default is disabled. In that state `POST /api/eval/actors` returns the standard 404 before body parsing or database access. Explicitly enabling the flag in any environment, including production, allows unauthenticated provisioning. Isolate the competition deployment and its synthetic data from real accounts. Disabling the flag and restarting prevents new requests but leaves existing accounts and issued tokens intact.

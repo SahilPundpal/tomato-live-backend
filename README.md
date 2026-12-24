@@ -104,6 +104,8 @@ npm run test:smoke
 npm run infra:test:down
 ```
 
+`npm run test:infra` runs one test file at a time. This limits overlapping pool startup, fixture setup and teardown after earlier runs hit test deadlines. Each concurrency test still runs its HTTP requests and PostgreSQL transactions in parallel. The ordinary suite keeps its own worker defaults and needs no external services.
+
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
 The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. To simulate dispatch it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
@@ -112,7 +114,9 @@ With the test services running and migrations applied, run `npx vitest run tests
 
 For status updates, run `npx vitest run tests/infra/status-concurrency.test.ts` with the same test services. The suite starts competing transactions before any acquire order locks. Run `npm test` for all 36 state pairs and validation rules without Docker.
 
-Run `npx vitest run tests/unit/payment.test.ts` without Docker for signature and clock checks. With dedicated services up, run `npx vitest run tests/infra/payments.test.ts tests/infra/payment-concurrency.test.ts` for raw HTTP, payment, rollback and concurrency checks.
+Run `npx vitest run tests/unit/payment.test.ts` without Docker for signature and clock checks. With dedicated services up, run `npx vitest run tests/infra/payment-concurrency.test.ts` to repeat the payment races, restart and recovery checks.
+
+Local payment reliability verification passed 254 ordinary tests and 353 infrastructure tests. Both standard infrastructure runs passed and left zero fixture rows or other test database connections. The 14 payment concurrency and recovery tests passed in three focused runs. Ten simultaneous copies of one signed event produced one HTTP 200, nine HTTP 409 responses and one stored payment. These checks cover local correctness. Production throughput remains unmeasured.
 
 For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
@@ -350,7 +354,7 @@ The project returns HTTP 200 with `{"received":true,"order_id":"<order UUID>","p
 | 413 / 415 | `PAYLOAD_TOO_LARGE` or `UNSUPPORTED_MEDIA_TYPE`                                                                                                                                                |
 | 500       | `INTERNAL_ERROR`                                                                                                                                                                               |
 
-A fresh timestamp cannot reuse a committed event ID, even for another order or amount. The project deliberately rejects replays with 409. A second ID cannot pay the same order twice. Check the current order after a lost response. Cancellation that commits first prevents payment. A later permitted cancellation preserves PAID and the payment record. No refund or external provider call occurs.
+A fresh timestamp cannot reuse a committed event ID, even for another order or amount. The project deliberately rejects replays with 409. This protection survives app and pool restarts. Simultaneous payments for one order commit once, even across separate application instances. If a transaction rolls back before commit, its event ID remains available for retry. Check the current order after a lost response. Cancellation that commits first prevents payment. A later permitted cancellation preserves PAID and the payment record. No refund or external provider call occurs.
 
 ## Authentication
 
@@ -508,7 +512,7 @@ tests/
   infra/status.fixtures.ts   Isolated payment and assignment setup
   unit/payment.test.ts       Signature, clock and configuration checks
   infra/payments.test.ts     Signed HTTP requests against real orders
-  infra/payment-concurrency.test.ts Competing payments and rollback
+  infra/payment-concurrency.test.ts Payment races, restart, rollback and retry
   infra/transaction-race.ts  Shared transaction synchronization for tests
   unit/order.transitions.test.ts Transition matrix, roles and prerequisites
   infra/order-concurrency.test.ts PostgreSQL races, separate pools and restarts
@@ -547,3 +551,4 @@ tsconfig.build.json          Application-only build
 - Codex wrote failing replay tests, implemented customer-scoped PostgreSQL replay and deterministic fingerprints, updated the smoke test and API documentation, and repeated the concurrent placement tests using isolated services.
 - Codex wrote the status tests and implementation, added payment and assignment checks, transactional history, READY events and capacity release, extended Swagger and the smoke test, and verified rollback and competing requests against isolated PostgreSQL.
 - Codex wrote failing webhook and OpenAPI tests, implemented signed mock payments, extracted shared numeric and locking helpers, and updated the compiled lifecycle test and documentation. The integration tests exercise PostgreSQL with synthetic provider events. No external payment service was involved.
+- Codex reviewed order and payment behavior, limited infrastructure file concurrency, batched fixture cleanup, and added PostgreSQL tests for overlapping notifications, cancellation, acceptance, independent pools, restart and recovery. The test harness controls lock order while PostgreSQL performs all row locks and writes.

@@ -1,4 +1,5 @@
 import type { Test } from 'supertest';
+import * as orderLocks from '../../src/modules/orders/order.lock.js';
 import { expect, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -11,7 +12,7 @@ import {
 export async function race(
   clients: PrismaClient[],
   calls: Test[],
-  expectedCollisions: number,
+  expectedCollisions: number | 'shared provider ID',
 ) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -59,13 +60,70 @@ export async function race(
     const results = await Promise.all(calls);
     expect(timedOut).toBe(false);
     expect(arrivals).toBe(calls.length);
-    expect(collisions).toEqual(
-      Array.from({ length: expectedCollisions }, () => 'IdempotencyRecord'),
-    );
+    if (expectedCollisions === 'shared provider ID') {
+      // Across orders the loser may see the committed event on lookup or collide on insert.
+      expect([[], ['PaymentEvent']]).toContainEqual(collisions);
+    } else {
+      expect(collisions).toEqual(
+        Array.from({ length: expectedCollisions }, () => 'IdempotencyRecord'),
+      );
+    }
     return results;
   } finally {
     clearTimeout(deadline);
     release();
     for (const spy of spies) spy.mockRestore();
+  }
+}
+
+function signal() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { ready, release };
+}
+
+// Start the second HTTP request while the first transaction is at the lock boundary.
+// Both must arrive before either locks. The leader never waits while holding the row.
+export async function orderedRace(first: Test, second: Test) {
+  const startSecond = signal();
+  const bothReady = signal();
+  const locked = signal();
+  const acquire = orderLocks.lockOrder;
+  let timedOut = false;
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    startSecond.release();
+    bothReady.release();
+    locked.release();
+  }, 6000);
+  const spy = vi
+    .spyOn(orderLocks, 'lockOrder')
+    .mockImplementationOnce(async (tx, id) => {
+      startSecond.release();
+      await bothReady.ready;
+      try {
+        await acquire(tx, id);
+      } finally {
+        locked.release();
+      }
+    })
+    .mockImplementationOnce(async (tx, id) => {
+      bothReady.release();
+      await locked.ready;
+      await acquire(tx, id);
+    });
+  try {
+    const results = await Promise.all([
+      first,
+      startSecond.ready.then(() => second),
+    ] as const);
+    expect(timedOut).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(2);
+    return results;
+  } finally {
+    clearTimeout(deadline);
+    spy.mockRestore();
   }
 }
