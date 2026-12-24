@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Customer registration, password login and current profile retrieval use the shared database module. Order endpoints, queue workers, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement and order retrieval use the shared database module. Order transitions, payments, queue workers, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -13,6 +13,8 @@ flowchart LR
     Ready --> Redis[(Redis)]
     App --> Auth[Authentication]
     Auth --> Prisma
+    App --> Orders[Order placement and retrieval]
+    Orders --> Prisma
     App --> Evaluation[Optional evaluation actors]
     Evaluation --> Prisma
     App --> Docs[Swagger UI and OpenAPI]
@@ -54,7 +56,18 @@ Evaluation actors have a null password hash and use the same token issuer. Passw
 
 `requireRole` checks only the authenticated identity. An absent identity yields 401. An authenticated role outside the explicit allowlist yields 403, including ADMIN unless listed. Tests exercise the combinations on a separate Express instance.
 
-Resource authorization belongs to future business routes. For an order, compare the customer's User UUID with `customerId`. For rider and restaurant operations, require a linked, active profile and compare `riderId` or `restaurantId` with the resource. These profile IDs differ from the User UUID in `sub`. The request identity carries `riderIsActive` or `restaurantIsActive` internally so account activity and profile eligibility remain separate. Profile retrieval exposes the relevant ID only.
+`GET /api/orders/:id` authenticates the caller and validates the UUID. The service combines it with the Prisma predicate from `orderReadScope`. A customer must match `customerId`. A restaurant must own the active profile matching `restaurantId`. A rider must own the active profile linked through the order's assignment. An offer alone is insufficient. Only ADMIN has an unrestricted read predicate. A missing profile, inactive profile, inaccessible order or unknown order produces the same 404. Inactive user accounts fail authentication with 401.
+
+The serializer returns the selected order and item fields in snake_case. Customers, assigned riders and administrators see the delivery address. Restaurants receive delivery coordinates without the address. Responses exclude account details, payment events, internal IDs for line items and idempotency data. Both routes disable caching. Future write operations will need their own permission checks in addition to resource visibility.
+
+## Order placement
+
+1. `POST /api/orders` requires an authenticated CUSTOMER. The application takes `customerId` from the verified identity. The controller checks the distinct HTTP headers for a single printable key of up to 128 characters. It rejects comma-joined values. Strict Zod schemas whitelist the restaurant profile UUID, 1–100 items, coordinates and address.
+2. Before opening a transaction, the service computes the total, fingerprints the validated body with SHA-256 and allocates UUIDs. Item UUIDs are sorted before assignment in submission order. Reading by ascending ID reproduces that order without a position column.
+3. A single interactive Prisma transaction uses a parameterized PostgreSQL query with `FOR SHARE` on the restaurant and its user. Shared locks allow simultaneous placements and prevent concurrent deactivation of those rows until commit. An unknown profile produces 404. An inactive profile, inactive user or incompatible user role produces 409.
+4. The transaction inserts the PLACED order with PENDING payment, bulk inserts its items, records the initial change from null to PLACED by the authenticated customer, and inserts the idempotency record. It reads back persisted values using the same projection as retrieval. The controller returns 201 after commit. Failures roll back all writes. Placement creates no payment event, assignment, offer or dispatch outbox event.
+
+The database unique index on `(customer_id, key)` permits the same key across customers. Only a Prisma P2002 matching that constraint during the key insert becomes `IDEMPOTENCY_CONFLICT` (409). A losing transaction rolls back even if its order and items have already been inserted. Other database failures use a generic 500. The stored hash is provisional. This stage does not compare payloads or replay a prior response.
 
 ## Evaluation actor provisioning
 
@@ -73,9 +86,9 @@ One HTTP POST to the compiled production-mode server on Windows 11 with Node.js 
 
 ## API documentation
 
-The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks and authentication are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
+The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication and orders are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
 
-`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. Only `GET /api/auth/me` declares Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
+`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and both order operations declare Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
 
 ## Relationships
 
@@ -124,7 +137,7 @@ The unique pairs on orders and triples on offers provide the exact keys PostgreS
 
 ### Money and input boundaries
 
-Order totals and payment amounts use `numeric(12,2)`. Unit prices use `numeric(9,2)`. Monetary checks reject negative amounts and PostgreSQL numeric NaN. A quantity of 1 through 999 keeps a single maximum-priced line within total precision. Multiple lines can still overflow. Future APIs must reject excess decimal places before PostgreSQL can round them, validate integer quantities and price limits, compute totals using decimal arithmetic, and cap the sum at 9,999,999,999.99. The order serializer must expose `id`, `status` and `total` with an explicit decimal representation.
+Unit prices use `numeric(9,2)`. Order totals and future payment amounts use `numeric(12,2)` in rupees. The order JSON parser checks the original numeric literal for lost precision. Zod rejects invalid prices before PostgreSQL can round them. Each line multiplies a Prisma Decimal price by an integer quantity from 1 to 999. Decimal addition produces the total. Totals exceeding 9,999,999,999.99 fail before any write. Zero is valid and leaves payment pending. The serializer converts stored amounts to JSON numbers only at the response boundary. Synthetic assessment prices come from the request. Production pricing would require an authoritative catalogue.
 
 The application must normalize and validate email, enforce role and profile compatibility, authorize actors, validate lifecycle transitions and write status history in the same transaction. A foreign key verifies a user exists but cannot establish the user's role. Payment processing must verify the provider signature and replay window before recording the event and applying its effect in one transaction.
 
@@ -140,9 +153,11 @@ The application must normalize and validate email, enforce role and profile comp
 
 These are design requirements for future services. The database enforces the row-level and uniqueness rules above. It does not execute these workflows.
 
-### Idempotent order creation
+### Replay and lifecycle
 
-Normalize the request and compute a stable request digest. In a single transaction create the order, items, initial history and idempotency record. On a competing customer/key uniqueness conflict, roll back the entire losing transaction before reading the winner. Return its order for an identical digest or report a conflict for different input. Different customers may use the same key. No raw request body is needed.
+Future replay handling will define canonical hashing, compare the winning request after rollback and distinguish identical retries from changed payloads. Dedicated concurrent replay tests are pending.
+
+Only PLACED is implemented. The planned lifecycle is PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED, with separate cancellation rules. Acceptance will require verified payment success for the stored amount. Dispatch must wait until READY.
 
 ### Outbox and dispatch recovery
 

@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profile retrieval, role checks, liveness, dependency readiness and optional evaluation actor generation. Swagger UI documents the available API. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Order processing, dispatch, tracking, payments and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authentication flow, data model and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement and permission-checked retrieval. Swagger UI documents these operations and the liveness and readiness checks. Prisma 7 connects to PostgreSQL, and Redis connectivity is available. Payment processing, order transitions, dispatch, tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -98,12 +98,16 @@ npm run infra:test:up
 npm run db:test:deploy
 npm run db:test:status
 npm run test:infra
+npm run build
+npm run test:smoke
 npm run infra:test:down
 ```
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-Authentication and evaluation tests create unique accounts and remove only their own profiles and users. For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, retrieval, privacy and duplicate handling. It cleans up the rows belonging to its generated accounts and closes its server and connections. Rebuild after source edits before running it again.
+
+For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
 ## Swagger UI and OpenAPI
 
@@ -144,6 +148,77 @@ The HTTP 200 response has `Cache-Control: no-store`. Placeholders below stand fo
 All fields are required. To bound resource use, each count accepts integers from 0 to 1,000 and `rider_capacity` accepts integers from 1 to 100. The simulator example uses 100 riders, 10 restaurants and 300 customers with capacity 2. Each zero count produces an empty array. Three zeros skip database work. Coordinates must be finite numbers with latitude from −90 to 90 and longitude from −180 to 180. Numeric strings, extra fields and role overrides return HTTP 400 `VALIDATION_ERROR`. There is no ADMIN option.
 
 Each call creates fresh active accounts with no password. Use their tokens immediately with `/api/auth/me`. JWT subjects always identify users. Customer IDs match `user.id`, rider IDs match `user.riderId` and restaurant IDs match `user.restaurantId`. Restaurant pickup points are within approximately 500 metres of `near`. Riders start with zero active orders and reserved offers. They will need valid location updates before dispatch eligibility. Location ingestion and dispatch are future work.
+
+## Orders
+
+### Place an order
+
+Use a customer token and an active restaurant **profile UUID**. For local testing, generate one restaurant and two customers with the evaluation operation above. In Swagger, authorize as the first customer, open `POST /api/orders`, click **Try it out**, enter a fresh `Idempotency-Key` and replace the example `restaurant_id` with the generated restaurant ID. Select **Execute**.
+
+```http
+POST /api/orders
+Authorization: Bearer <customer token>
+Idempotency-Key: 601d7241-8505-4549-9a46-a169de494a8b
+Content-Type: application/json
+
+{
+  "restaurant_id": "8c8e96d3-a4a1-4f44-b633-0d32261b69ab",
+  "items": [
+    { "name": "Paneer Butter Masala", "quantity": 2, "unit_price": 180 },
+    { "name": "Butter Naan", "quantity": 3, "unit_price": 30 }
+  ],
+  "delivery_location": { "lat": 21.2514, "lng": 81.6296 },
+  "delivery_address": "NIT Raipur, Chhattisgarh"
+}
+```
+
+The API returns HTTP 201 and the persisted order.
+
+```json
+{
+  "id": "0fd8a970-2c53-4225-960e-1d296c97fb30",
+  "status": "PLACED",
+  "payment_status": "PENDING",
+  "total": 450,
+  "restaurant_id": "8c8e96d3-a4a1-4f44-b633-0d32261b69ab",
+  "items": [
+    { "name": "Paneer Butter Masala", "quantity": 2, "unit_price": 180 },
+    { "name": "Butter Naan", "quantity": 3, "unit_price": 30 }
+  ],
+  "delivery_location": { "lat": 21.2514, "lng": 81.6296 },
+  "delivery_address": "NIT Raipur, Chhattisgarh",
+  "created_at": "2026-12-23T12:00:00.000Z"
+}
+```
+
+The competition brief specifies the endpoints, key header and core response fields. The snake_case body above and these limits are implementation choices. All request fields are required. Extra fields, including customer identity, totals, status and payment information, are rejected.
+
+| Field                         | Accepted input                                                                                      |
+| ----------------------------- | --------------------------------------------------------------------------------------------------- |
+| `Idempotency-Key`             | One nonblank header of 1–128 printable ASCII characters, excluding commas. A new UUID works well.   |
+| `restaurant_id`               | UUID of an active restaurant with an active restaurant account                                      |
+| `items`                       | 1–100 entries                                                                                       |
+| `name` and `delivery_address` | Nonblank strings without control characters. Trimmed limits of 150 and 500 characters respectively. |
+| `quantity`                    | Integer 1–999                                                                                       |
+| `unit_price`                  | JSON number from 0 to 9,999,999.99, up to two decimal places                                        |
+| `delivery_location`           | Finite numeric latitude from −90 to 90 and longitude from −180 to 180, stored to six decimal places |
+
+The server sums quantity × unit price using exact decimal arithmetic. Prices and totals use rupees throughout, including the planned payment amount. The maximum total is 9,999,999,999.99. The API sends JSON numbers, so ₹0.30 may appear as `0.3`. Zero-priced items and zero-total orders are valid and still start with payment pending. These assessment prices are synthetic inputs. A production service would resolve prices from a trusted catalogue.
+
+Each key is scoped to one customer. Repeating a valid placement with a used key returns HTTP 409 `IDEMPOTENCY_CONFLICT` without creating a second order. Different customers can use the same key. Replay and payload comparison are future work. Use a new key only for a new order.
+
+### Retrieve an order
+
+Use the returned order ID in Swagger or send the following request.
+
+```http
+GET /api/orders/0fd8a970-2c53-4225-960e-1d296c97fb30
+Authorization: Bearer <token>
+```
+
+HTTP 200 includes the placement fields and an ISO `updated_at` timestamp. The owning customer, active assigned rider and an administrator can see the complete order. The active owning restaurant receives the coordinates but no `delivery_address`. No role receives customer account details. An offer alone grants no access.
+
+Invalid input, keys, monetary precision, totals or UUIDs return 400. Missing or invalid authentication returns 401. Non-customer placement returns 403. An unknown restaurant returns 404 and an unavailable restaurant returns 409. Retrieval returns the same 404 `ORDER_NOT_FOUND` for missing and inaccessible orders. To check privacy, repeat the GET using the second customer's token.
 
 ## Authentication
 
@@ -286,6 +361,7 @@ src/
     notFound.ts              Unmatched routes
   modules/auth/              Routes, controllers, validation and persistence
   modules/evaluation/        Simulator account generation and nearby pickup points
+  modules/orders/            Placement, money, access checks and serialization
   docs/                      OpenAPI paths, schemas and example payloads
   types/express.d.ts         Typed request identity
   utils/                     Password, JWT and public error utilities
@@ -293,6 +369,9 @@ tests/
   unit/                      Password, JWT, coordinate and input checks
   config/evaluation.test.ts  Evaluation flag parsing
   infra/evaluation.test.ts   Provisioning, identity, rollback and enabled OpenAPI
+  infra/orders.test.ts       Authenticated order contracts and transaction rollback
+  unit/orders.test.ts        Monetary limits, validation and public order JSON
+  smoke/orders.mjs           Compiled HTTP flow against isolated services
   infra/auth.fixtures.ts     Isolated test identities and cleanup
   infra/register.test.ts     Registration and duplicate races
   infra/login.test.ts        Login and current profile
@@ -321,3 +400,4 @@ tsconfig.build.json          Application-only build
 - Codex assisted with Prisma integration, schema design, SQL constraints and migration review, local migration execution, persistence tests and architecture documentation.
 - Codex assisted with test-first authentication development, Argon2id and JWT configuration, customer registration, login, profile retrieval, role checks, documentation and local verification.
 - Codex wrote and ran tests for evaluation actors and OpenAPI, implemented bulk provisioning and Swagger UI, checked the compiled app and browser UI, measured one local provisioning request and updated the documentation.
+- Codex wrote tests before implementing order creation and retrieval, added decimal validation, transactional writes and access checks, updated OpenAPI and ran an automated compiled-app smoke test using synthetic actors.

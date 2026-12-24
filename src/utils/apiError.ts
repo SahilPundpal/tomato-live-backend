@@ -4,6 +4,13 @@ const errors = {
   UNAUTHORIZED: [401, 'Authentication required.'],
   FORBIDDEN: [403, 'Access denied.'],
   EMAIL_ALREADY_EXISTS: [409, 'Email already exists.'],
+  IDEMPOTENCY_KEY_REQUIRED: [400, 'Idempotency-Key is required.'],
+  INVALID_IDEMPOTENCY_KEY: [400, 'Invalid Idempotency-Key.'],
+  ORDER_TOTAL_OVERFLOW: [400, 'Order total exceeds the supported limit.'],
+  RESTAURANT_NOT_FOUND: [404, 'Restaurant not found.'],
+  RESTAURANT_UNAVAILABLE: [409, 'Restaurant unavailable.'],
+  ORDER_NOT_FOUND: [404, 'Order not found.'],
+  IDEMPOTENCY_CONFLICT: [409, 'Idempotency-Key already used.'],
 } as const;
 
 export class ApiError extends Error {

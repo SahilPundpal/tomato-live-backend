@@ -29,7 +29,7 @@ it('serves Swagger HTML and local UI assets with same-origin initialization', as
   }
 });
 
-it('validates the default OpenAPI document and only requires bearer auth for me', async () => {
+it('validates the default OpenAPI document and protects me and both order operations', async () => {
   const res = await request(app)
     .get('/openapi.json')
     .expect(200)
@@ -44,12 +44,57 @@ it('validates the default OpenAPI document and only requires bearer auth for me'
         bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
       },
     },
-    paths: { '/api/auth/me': { get: { security: [{ bearerAuth: [] }] } } },
+    paths: {
+      '/api/auth/me': { get: { security: [{ bearerAuth: [] }] } },
+      '/api/orders': {
+        post: {
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              name: 'Idempotency-Key',
+              in: 'header',
+              required: true,
+              schema: { maxLength: 128 },
+            },
+          ],
+          responses: {
+            201: {
+              content: {
+                'application/json': {
+                  example: {
+                    status: 'PLACED',
+                    payment_status: 'PENDING',
+                    total: 450,
+                  },
+                },
+              },
+            },
+            409: {},
+          },
+        },
+      },
+      '/api/orders/{id}': {
+        get: {
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              name: 'id',
+              in: 'path',
+              required: true,
+              schema: { format: 'uuid' },
+            },
+          ],
+          responses: { 200: {}, 404: {} },
+        },
+      },
+    },
   });
   expect(Object.keys(spec.paths ?? {}).sort()).toEqual([
     '/api/auth/login',
     '/api/auth/me',
     '/api/auth/register',
+    '/api/orders',
+    '/api/orders/{id}',
     '/health',
     '/ready',
   ]);

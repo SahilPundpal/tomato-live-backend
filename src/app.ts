@@ -6,6 +6,7 @@ import { notFound } from './middleware/notFound.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 import type { AuthDependencies } from './modules/auth/auth.service.js';
 import { evaluationRouter } from './modules/evaluation/evaluation.routes.js';
+import { orderRouter } from './modules/orders/order.routes.js';
 import { readiness, type ReadinessChecks } from './readiness.js';
 
 const unavailable = () => Promise.reject(new Error('Service not configured'));
@@ -44,6 +45,8 @@ export function createApp(
     swaggerUi.setup(null, uiOptions),
   );
 
+  // Orders inspect original numeric literals before the general JSON parser.
+  if (dependencies.auth) app.use('/api/orders', orderRouter(dependencies.auth));
   // Register any webhook that needs the raw request body before this parser.
   app.use(express.json());
 

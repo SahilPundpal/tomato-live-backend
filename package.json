@@ -18,6 +18,7 @@
     "test": "vitest run --exclude=tests/infra/**",
     "test:watch": "vitest --watch --exclude=tests/infra/**",
     "test:infra": "vitest run tests/infra",
+    "test:smoke": "node --env-file-if-exists=.env tests/smoke/orders.mjs",
     "db:generate": "prisma generate",
     "db:validate": "prisma validate",
     "db:migrate": "prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script",
