@@ -45,6 +45,23 @@ it('validates the default OpenAPI document and protects me and all order operati
       },
     },
     paths: {
+      '/api/payments/webhook': {
+        post: {
+          security: [],
+          parameters: [{ name: 'X-Signature', in: 'header', required: true }],
+          requestBody: { required: true },
+          responses: {
+            200: {},
+            400: {},
+            401: {},
+            404: {},
+            409: {},
+            413: {},
+            415: {},
+            500: {},
+          },
+        },
+      },
       '/api/auth/me': { get: { security: [{ bearerAuth: [] }] } },
       '/api/orders': {
         post: {
@@ -131,11 +148,12 @@ it('validates the default OpenAPI document and protects me and all order operati
     '/api/orders',
     '/api/orders/{id}',
     '/api/orders/{id}/status',
+    '/api/payments/webhook',
     '/health',
     '/ready',
   ]);
   expect(res.text).not.toMatch(
-    /localhost|127\.0\.0\.1|JWT_SECRET|passwordHash|eyJ[\w-]+\.|\/api\/eval|EvaluationRequest/,
+    /localhost|127\.0\.0\.1|JWT_SECRET|PAYMENT_WEBHOOK_SECRET|passwordHash|eyJ[\w-]+\.|\/api\/eval|EvaluationRequest/,
   );
   expect(spec).not.toHaveProperty('security');
   for (const path of [

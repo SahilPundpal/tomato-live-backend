@@ -1,6 +1,7 @@
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.js';
 import { ApiError } from '../../utils/apiError.js';
 import type { AuthIdentity } from '../auth/auth.service.js';
+import { lockOrder, orderWriteTime } from './order.lock.js';
 import type { StatusInput } from './order.schemas.js';
 import { orderFields } from './order.serializer.js';
 import { orderReadScope } from './order.service.js';
@@ -90,10 +91,7 @@ export async function changeOrderStatus(
   const scope = orderReadScope(user);
   return prisma.$transaction(async (tx) => {
     // Lock the order first. All subsequent reads use this transaction's client.
-    const [row] = await tx.$queryRaw<
-      { id: string }[]
-    >`SELECT id FROM orders WHERE id=${id}::uuid FOR UPDATE`;
-    if (!row) throw new ApiError('ORDER_NOT_FOUND');
+    await lockOrder(tx, id);
     const current = await tx.order.findFirst({
       where: { id, ...scope },
       select: { status: true, paymentStatus: true, restaurantId: true },
@@ -118,14 +116,7 @@ export async function changeOrderStatus(
       current.paymentStatus,
       locked?.assignment.completedAt === null,
     );
-    // Transaction-start time may predate a competing transition we waited for.
-    const [clock] = await tx.$queryRaw<{ at: Date }[]>`
-     SELECT GREATEST(clock_timestamp(),created_at,updated_at + interval '1 millisecond',
-       paid_at,accepted_at,ready_at,picked_up_at)::timestamptz(3) AS at
-     FROM orders WHERE id=${id}::uuid
-   `;
-    if (!clock) throw new Error('Missing locked order');
-    const { at } = clock;
+    const at = await orderWriteTime(tx, id);
     const order = await tx.order.update({
       where: { id },
       data: { status, updatedAt: at, ...lifecycle(input, at) },

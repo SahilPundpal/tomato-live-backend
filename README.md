@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval and status updates. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Payment webhooks, refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks and status updates. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -12,10 +12,10 @@ Run `npm run db:generate` after installation and after editing the schema. The E
 
 For a fresh checkout, copy `.env.example` to `.env` once. In PowerShell use `Copy-Item .env.example .env` only if the file is absent. Choose two different URL-safe local passwords and replace each placeholder in both its password field and the corresponding URL. Keep this ignored file private. The PostgreSQL image initializes passwords only when the volume is empty.
 
-On a fresh copy of the template, generate a local signing key with the following command. It fills only an empty `JWT_SECRET=` line and prints no key. Skip this step if you already have a key.
+On a fresh template generate independent local keys. This command fills only empty JWT and webhook key lines and prints neither key.
 
 ```sh
-node -e "const fs=require('node:fs'), s=fs.readFileSync('.env','utf8'); if (/^JWT_SECRET=$/m.test(s)) fs.writeFileSync('.env',s.replace(/^JWT_SECRET=$/m,'JWT_SECRET='+require('node:crypto').randomBytes(32).toString('hex')))"
+node -e "const fs=require('node:fs'), s=fs.readFileSync('.env','utf8'); const updated=s.replace(/^(JWT_SECRET|PAYMENT_WEBHOOK_SECRET)=$/gm,(_,name)=>name+'='+require('node:crypto').randomBytes(32).toString('hex')); if(updated!==s)fs.writeFileSync('.env',updated)"
 ```
 
 ```sh
@@ -51,6 +51,7 @@ Each service has its own named volume and health check. Redis uses append-only p
 - Test mode requires `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The production app does not need test settings.
 - `ENABLE_EVAL_ENDPOINTS` accepts only lowercase `true` and `false`. It defaults to `false` when absent. **Set `ENABLE_EVAL_ENDPOINTS=true` explicitly on the competition deployment**, including when `NODE_ENV=production`. Use a separate deployment with synthetic data only. Anyone with access to this endpoint can create accounts and receive working credentials.
 - HTTP startup requires `JWT_SECRET`, exactly 32 cryptographically random bytes encoded as 64 hexadecimal characters. Supply a separate key for each deployment. `JWT_EXPIRES_IN` defaults to `24h` and accepts a positive integer followed by `s`, `m`, `h` or `d` up to seven days. Tests use ephemeral keys. Prisma commands require no JWT settings.
+- HTTP startup also requires a separate `PAYMENT_WEBHOOK_SECRET`. Supply the exact organizer-provided string separately on the competition deployment. Do not decode it or reuse the JWT key. Quote significant spaces in local environment files. `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` accepts 1–3600 whole seconds and defaults to 300. Prisma commands need neither setting.
 
 Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
 
@@ -105,13 +106,15 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses an ephemeral signing key. It checks health, readiness, Swagger, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It sets PAID and creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. To simulate dispatch it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
 For status updates, run `npx vitest run tests/infra/status-concurrency.test.ts` with the same test services. The suite starts competing transactions before any acquire order locks. Run `npm test` for all 36 state pairs and validation rules without Docker.
 
-For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+Run `npx vitest run tests/unit/payment.test.ts` without Docker for signature and clock checks. With dedicated services up, run `npx vitest run tests/infra/payments.test.ts tests/infra/payment-concurrency.test.ts` for raw HTTP, payment, rollback and concurrency checks.
+
+For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
 ## Swagger UI and OpenAPI
 
@@ -207,7 +210,7 @@ The competition brief specifies the endpoints, key header and core response fiel
 | `unit_price`                  | JSON number from 0 to 9,999,999.99, up to two decimal places                                        |
 | `delivery_location`           | Finite numeric latitude from −90 to 90 and longitude from −180 to 180, stored to six decimal places |
 
-The server sums quantity × unit price using exact decimal arithmetic. Prices and totals use rupees throughout, including the planned payment amount. The maximum total is 9,999,999,999.99. The API sends JSON numbers, so ₹0.30 may appear as `0.3`. Zero-priced items and zero-total orders are valid and still start with payment pending. These assessment prices are synthetic inputs. A production service would resolve prices from a trusted catalogue.
+The server sums quantity × unit price using exact decimal arithmetic. Prices, totals and webhook amounts use rupees throughout. The maximum total is 9,999,999,999.99. The API sends JSON numbers, so ₹0.30 may appear as `0.3`. Zero-priced items and zero-total orders are valid and still start with payment pending. These assessment prices are synthetic inputs. A production service would resolve prices from a trusted catalogue.
 
 ### Retry an order safely
 
@@ -280,7 +283,74 @@ Status names are case-sensitive. A supplied reason must be nonblank, free of con
 
 HTTP 200 returns the order directly with `id`, `status`, `total`, `updated_at` and applicable ISO fields such as `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at` or `cancelled_at`. The restaurant view omits the delivery address. GET and creation replay reflect committed changes. Repeating a status update returns 409. Use GET to check the result after an interrupted response.
 
-Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery until payment and assignment integrations exist. A READY event records work for future dispatch. No worker currently consumes it.
+Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery while rider assignments require fixtures. A READY event records work for future dispatch. No worker currently consumes it.
+
+## Mock payments
+
+The competition mock provider sends `POST /api/payments/webhook` without a Bearer token. Send one `X-Signature: t=<unix seconds>,v1=<64 hex digits>` header and an uncompressed UTF-8 `application/json` body of at most 65,536 bytes. The optional charset is UTF-8. A synthetic event for a ₹450 order looks like this.
+
+```json
+{
+  "id": "evt_payment_001",
+  "type": "payment.succeeded",
+  "data": {
+    "order_id": "0fd8a970-2c53-4225-960e-1d296c97fb30",
+    "amount": 450
+  }
+}
+```
+
+Only these fields and this event type are accepted. Use an opaque unique provider ID of up to 255 UTF-16 code units. Control characters, unpaired surrogates and blank IDs are invalid. Case and surrounding spaces are significant. Supply a valid order UUID and a nonnegative JSON number in rupees with at most two decimal places. The amount must exactly match the stored total, including zero, up to ₹9,999,999,999.99. Numeric strings, hidden precision loss and rounding are rejected.
+
+### Sign a local request
+
+Configure the local mock provider and server with the same private `PAYMENT_WEBHOOK_SECRET`. The signature is the hex HMAC-SHA256 of the ASCII timestamp digits, one period and the exact body bytes, using the secret string as UTF-8. Serialize once. Changing whitespace, property order or a trailing newline requires signing again. Swagger UI documents the request and leaves signing to the sender.
+
+For a local exercise save this example as `send-payment.mjs` outside version control. Run `node --env-file=.env send-payment.mjs <order-uuid> <event-id>` from the project root with the UUID of a fresh ₹450 order. Choose a unique event ID, then reuse it for retries of that payment.
+
+```js
+import { createHmac } from 'node:crypto';
+
+const secret = process.env.PAYMENT_WEBHOOK_SECRET;
+const [, , order_id, id] = process.argv;
+if (!secret || !order_id || !id)
+  throw new Error('Supply a local secret, order ID and event ID');
+const event = {
+  id,
+  type: 'payment.succeeded',
+  data: { order_id, amount: 450 },
+};
+const body = Buffer.from(JSON.stringify(event) + '\n', 'utf8');
+const t = Math.floor(Date.now() / 1000);
+const v1 = createHmac('sha256', secret)
+  .update(t + '.')
+  .update(body)
+  .digest('hex');
+const response = await fetch('http://127.0.0.1:3000/api/payments/webhook', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-Signature': `t=${t},v1=${v1}`,
+  },
+  body,
+});
+console.log(response.status, await response.json());
+```
+
+### Results and retries
+
+The project returns HTTP 200 with `{"received":true,"order_id":"<order UUID>","payment_status":"PAID"}` after commit. The order stays PLACED. The owning restaurant can now send `{"status":"ACCEPTED"}` to `POST /api/orders/:id/status` with its Bearer token. Unpaid acceptance returns 409 even at ₹0. Only READY queues dispatch.
+
+| HTTP      | Result                                                                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400       | `INVALID_JSON` for malformed UTF-8 or JSON, `VALIDATION_ERROR` for an invalid event                                                                                                            |
+| 401       | `INVALID_WEBHOOK_SIGNATURE` for invalid authentication or time. Both boundaries are inclusive, so the default accepts a difference of exactly 300 seconds in either direction and rejects 301. |
+| 404       | `ORDER_NOT_FOUND`                                                                                                                                                                              |
+| 409       | `PAYMENT_EVENT_ALREADY_PROCESSED`, `ORDER_ALREADY_PAID`, `PAYMENT_AMOUNT_MISMATCH` or `PAYMENT_NOT_ALLOWED`                                                                                    |
+| 413 / 415 | `PAYLOAD_TOO_LARGE` or `UNSUPPORTED_MEDIA_TYPE`                                                                                                                                                |
+| 500       | `INTERNAL_ERROR`                                                                                                                                                                               |
+
+A fresh timestamp cannot reuse a committed event ID, even for another order or amount. The project deliberately rejects replays with 409. A second ID cannot pay the same order twice. Check the current order after a lost response. Cancellation that commits first prevents payment. A later permitted cancellation preserves PAID and the payment record. No refund or external provider call occurs.
 
 ## Authentication
 
@@ -424,6 +494,7 @@ src/
   modules/auth/              Routes, controllers, validation and persistence
   modules/evaluation/        Simulator account generation and nearby pickup points
   modules/orders/            Placement, money, access checks and serialization
+  modules/payments/          Raw webhook, signature checks and payment transaction
   docs/                      OpenAPI paths, schemas and example payloads
   types/express.d.ts         Typed request identity
   utils/                     Password, JWT and public error utilities
@@ -435,6 +506,9 @@ tests/
   infra/order-status.test.ts Lifecycle, permissions, history and rollback
   infra/status-concurrency.test.ts Concurrent transitions and workload release
   infra/status.fixtures.ts   Isolated payment and assignment setup
+  unit/payment.test.ts       Signature, clock and configuration checks
+  infra/payments.test.ts     Signed HTTP requests against real orders
+  infra/payment-concurrency.test.ts Competing payments and rollback
   infra/transaction-race.ts  Shared transaction synchronization for tests
   unit/order.transitions.test.ts Transition matrix, roles and prerequisites
   infra/order-concurrency.test.ts PostgreSQL races, separate pools and restarts
@@ -472,3 +546,4 @@ tsconfig.build.json          Application-only build
 - Codex wrote tests before implementing order creation and retrieval, added decimal validation, transactional writes and access checks, updated OpenAPI and ran an automated compiled-app smoke test using synthetic actors.
 - Codex wrote failing replay tests, implemented customer-scoped PostgreSQL replay and deterministic fingerprints, updated the smoke test and API documentation, and repeated the concurrent placement tests using isolated services.
 - Codex wrote the status tests and implementation, added payment and assignment checks, transactional history, READY events and capacity release, extended Swagger and the smoke test, and verified rollback and competing requests against isolated PostgreSQL.
+- Codex wrote failing webhook and OpenAPI tests, implemented signed mock payments, extracted shared numeric and locking helpers, and updated the compiled lifecycle test and documentation. The integration tests exercise PostgreSQL with synthetic provider events. No external payment service was involved.

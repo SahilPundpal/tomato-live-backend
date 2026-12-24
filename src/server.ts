@@ -1,16 +1,18 @@
 import { createApp } from './app.js';
 import { createDatabase } from './config/database.js';
-import { parseEnv, parseJwtEnv } from './config/env.js';
+import { parseEnv, parseJwtEnv, parseWebhookEnv } from './config/env.js';
 import { createRedis } from './config/redis.js';
 
 const env = parseEnv(process.env);
 const jwt = parseJwtEnv(process.env);
+const webhook = parseWebhookEnv(process.env);
 const database = createDatabase(env.DATABASE_URL);
 const redis = createRedis(env.REDIS_URL);
 const app = createApp({
   postgres: database.check,
   redis: redis.check,
   auth: { prisma: database.prisma, jwt },
+  webhook,
   enableEvalEndpoints: env.ENABLE_EVAL_ENDPOINTS,
 });
 

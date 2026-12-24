@@ -6,12 +6,13 @@ import { issueToken } from '../../src/utils/jwt.js';
 import { authFixtures } from './auth.fixtures.js';
 
 export function statusFixtures() {
-  const { app, account, prisma, jwt } = authFixtures();
+  const { app, account, prisma, jwt, webhook } = authFixtures();
   const customers: string[] = [];
   afterEach(async () => {
     const where = { customerId: { in: customers } };
     const related = { order: where };
     await prisma.$transaction([
+      prisma.paymentEvent.deleteMany({ where: related }),
       prisma.dispatchOutbox.deleteMany({ where: related }),
       prisma.assignment.deleteMany({ where: related }),
       prisma.riderOffer.deleteMany({ where: related }),
@@ -33,7 +34,10 @@ export function statusFixtures() {
       .set('Authorization', 'Bearer ' + token)
       .send({ status });
   }
-  async function scenario(price = 150) {
+  async function scenario(
+    price = 150,
+    items = [{ name: 'Thali', quantity: 3, unit_price: price }],
+  ) {
     const customer = await actor('CUSTOMER');
     const restaurant = await actor('RESTAURANT');
     const rider = await actor('RIDER');
@@ -43,7 +47,7 @@ export function statusFixtures() {
     const restaurantId = restaurant.restaurant.id;
     const body = {
       restaurant_id: restaurantId,
-      items: [{ name: 'Thali', quantity: 3, unit_price: price }],
+      items,
       delivery_address: 'Campus',
       delivery_location: { lat: 21.25, lng: 81.63 },
     };
@@ -124,5 +128,5 @@ export function statusFixtures() {
       place,
     };
   }
-  return { app, prisma, jwt, actor, change, scenario };
+  return { app, prisma, jwt, actor, change, scenario, webhook };
 }

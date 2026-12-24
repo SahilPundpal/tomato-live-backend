@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import SwaggerParser from '@apidevtools/swagger-parser';
 import { z } from 'zod';
@@ -17,6 +17,10 @@ const env = parseEnv({
   ENABLE_EVAL_ENDPOINTS: 'true',
 });
 const jwt = { secret: randomBytes(32), expiresInSeconds: 300 };
+const webhook = {
+  secret: randomBytes(32).toString('base64url'),
+  toleranceSeconds: 300,
+};
 const database = createDatabase(env.DATABASE_URL);
 const { prisma } = database;
 const redis = createRedis(env.REDIS_URL);
@@ -24,6 +28,7 @@ const app = createApp({
   postgres: database.check,
   redis: redis.check,
   auth: { prisma, jwt },
+  webhook,
   enableEvalEndpoints: env.ENABLE_EVAL_ENDPOINTS,
 });
 const server = app.listen(0, '127.0.0.1');
@@ -32,15 +37,16 @@ try {
   await once(server, 'listening');
   await redis.connect();
   const base = 'http://127.0.0.1:' + server.address().port;
-  async function call(path, status, { token, key, body } = {}) {
+  async function call(path, status, { token, key, body, signature } = {}) {
     const response = await fetch(base + path, {
       method: body ? 'POST' : 'GET',
       headers: {
         ...(body && { 'Content-Type': 'application/json' }),
         ...(key && { 'Idempotency-Key': key }),
+        ...(signature && { 'X-Signature': signature }),
         ...(token && { Authorization: 'Bearer ' + token }),
       },
-      body: JSON.stringify(body),
+      body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(10000),
     });
     assert.equal(
@@ -60,6 +66,7 @@ try {
   );
   assert.ok(
     spec.paths['/api/orders']?.post &&
+      spec.paths['/api/payments/webhook']?.post &&
       spec.paths['/api/orders/{id}']?.get &&
       spec.paths['/api/orders/{id}/status']?.post,
   );
@@ -164,12 +171,54 @@ try {
     body: { status: 'ACCEPTED' },
   });
   assert.equal((await unpaid.json()).error.code, 'PAYMENT_REQUIRED');
-  // Only these isolated database fixtures stand in for payment and dispatch.
   const orderId = placed.id;
-  await prisma.order.update({
-    where: { id: orderId },
-    data: { paymentStatus: 'PAID', paidAt: new Date() },
+  const body = Buffer.from(
+    JSON.stringify({
+      id: 'evt_' + randomUUID(),
+      type: 'payment.succeeded',
+      data: { order_id: orderId, amount: placed.total },
+    }) + '\n',
+  );
+  const timestamp = Math.floor(Date.now() / 1000);
+  const digest = createHmac('sha256', webhook.secret)
+    .update(timestamp + '.')
+    .update(body)
+    .digest('hex');
+  const notify = (status) =>
+    call('/api/payments/webhook', status, {
+      body,
+      signature: 't=' + timestamp + ',v1=' + digest,
+    });
+  assert.deepEqual(await (await notify(200)).json(), {
+    received: true,
+    order_id: orderId,
+    payment_status: 'PAID',
   });
+  const paid = await (await call(path, 200, { token: owner.token })).json();
+  assert.equal(paid.payment_status, 'PAID');
+  assert.equal(paid.status, 'PLACED');
+  const paymentState = () =>
+    prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: {
+        payments: true,
+        history: true,
+        outboxEvents: true,
+        assignment: true,
+      },
+    });
+  const saved = await paymentState();
+  assert.ok(saved.paidAt);
+  assert.equal(saved.payments.length, 1);
+  assert.deepEqual(saved.payments[0].processedAt, saved.paidAt);
+  assert.equal(saved.history.length, 1);
+  assert.equal(saved.outboxEvents.length, 0);
+  assert.equal(saved.assignment, null);
+  assert.equal(
+    (await (await notify(409)).json()).error.code,
+    'PAYMENT_EVENT_ALREADY_PROCESSED',
+  );
+  assert.deepEqual(await paymentState(), saved);
   await transition(restaurant, 'ACCEPTED');
   await transition(restaurant, 'READY');
   assert.equal(
@@ -185,6 +234,7 @@ try {
   );
   assert.equal(await prisma.assignment.count({ where: { orderId } }), 0);
   const riderId = rider.id;
+  // Dispatch is still a fixture. Payment and status updates use HTTP.
   await prisma.$transaction(async (tx) => {
     const offer = await tx.riderOffer.create({
       data: {
@@ -224,6 +274,7 @@ try {
   assert.equal(current.id, orderId);
   assert.equal(current.status, 'DELIVERED');
   assert.equal(current.payment_status, 'PAID');
+  assert.deepEqual((await paymentState()).payments, saved.payments);
   assert.equal(await prisma.order.count({ where }), 1);
   assert.equal(await prisma.orderItem.count({ where: { orderId } }), 2);
   assert.equal(await prisma.idempotencyRecord.count({ where }), 1);
@@ -264,6 +315,7 @@ try {
       const users = { in: subjects };
       const where = { customerId: users };
       await prisma.$transaction([
+        prisma.paymentEvent.deleteMany({ where: { order: where } }),
         prisma.assignment.deleteMany({ where: { order: where } }),
         prisma.riderOffer.deleteMany({ where: { order: where } }),
         prisma.dispatchOutbox.deleteMany({ where: { order: where } }),

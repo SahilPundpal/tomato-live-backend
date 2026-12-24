@@ -1,4 +1,17 @@
 const errors = {
+  INVALID_JSON: [400, 'Malformed JSON body'],
+  UNSUPPORTED_MEDIA_TYPE: [415, 'Unsupported body encoding'],
+  INVALID_WEBHOOK_SIGNATURE: [401, 'Invalid webhook signature or timestamp.'],
+  PAYMENT_AMOUNT_MISMATCH: [
+    409,
+    'Payment amount does not match the order total.',
+  ],
+  PAYMENT_EVENT_ALREADY_PROCESSED: [
+    409,
+    'This payment event has already been processed.',
+  ],
+  ORDER_ALREADY_PAID: [409, 'This order is already paid.'],
+  PAYMENT_NOT_ALLOWED: [409, 'Payment is not allowed for this order.'],
   VALIDATION_ERROR: [400, 'Invalid request data.'],
   INVALID_CREDENTIALS: [401, 'Invalid email or password.'],
   UNAUTHORIZED: [401, 'Authentication required.'],

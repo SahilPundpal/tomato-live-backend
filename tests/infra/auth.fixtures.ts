@@ -5,6 +5,7 @@ import { createApp } from '../../src/app.js';
 import { createDatabase } from '../../src/config/database.js';
 import { parseEnv } from '../../src/config/env.js';
 import { Role } from '../../src/generated/prisma/enums.js';
+import { newSecret } from '../payment.helper.js';
 
 export function authFixtures() {
   if (existsSync('.env')) process.loadEnvFile('.env');
@@ -13,7 +14,9 @@ export function authFixtures() {
   const { prisma } = database;
   const jwt = { secret: randomBytes(32), expiresInSeconds: 3600 };
   const auth = { prisma, jwt };
+  const webhook = { secret: newSecret(), toleranceSeconds: 300 };
   const app = createApp({
+    webhook,
     postgres: database.check,
     redis: () => Promise.resolve(),
     auth,
@@ -71,5 +74,5 @@ export function authFixtures() {
   });
   afterAll(() => database.close());
 
-  return { app, prisma, jwt, auth, email, account };
+  return { app, prisma, jwt, auth, email, account, webhook };
 }

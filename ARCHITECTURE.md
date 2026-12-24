@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval and status transitions use the shared database module. Payment webhooks, refunds, rider assignment APIs, dispatch workers, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. Refunds, rider assignment APIs, dispatch workers, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -15,6 +15,8 @@ flowchart LR
     Auth --> Prisma
     App --> Orders[Order placement, retrieval and transitions]
     Orders --> Prisma
+    App --> Payments[Signed mock payments]
+    Payments --> Prisma
     App --> Evaluation[Optional evaluation actors]
     Evaluation --> Prisma
     App --> Docs[Swagger UI and OpenAPI]
@@ -89,6 +91,49 @@ Contenders can perform redundant work before rollback. Shared restaurant locks a
 
 The integration tests synchronize real transactions before their first write, check PostgreSQL unique violations, count committed rows and exercise separate pools. These guarantees apply to order creation. Dispatch concurrency remains future work.
 
+## Signed mock payments
+
+```mermaid
+sequenceDiagram
+    participant P as Mock provider
+    participant W as Express API
+    participant DB as PostgreSQL
+    participant R as Restaurant
+    P->>W: POST raw JSON and X-Signature
+    W->>W: Check transport, signature and timestamp
+    W->>W: Decode UTF-8, validate event and exact number
+    W->>DB: BEGIN and lock order FOR UPDATE
+    W->>DB: Check provider ID, stored total and eligibility
+    alt New eligible payment
+        W->>DB: Insert PaymentEvent and set PAID with one timestamp
+        W->>DB: COMMIT
+        W-->>P: 200, order remains PLACED
+        R->>W: Authenticated order status request for ACCEPTED
+        W->>DB: Separate order transaction checks PAID
+        W-->>R: 200 ACCEPTED
+    else Missing order, conflict or write failure
+        W->>DB: ROLLBACK
+        W-->>P: 404, 409 or generic 500
+    end
+```
+
+### HTTP boundary
+
+The order and payment routers run before the general Express JSON middleware. Order placement retains its JSON reviver. Only the webhook uses `express.raw` with inflation disabled, a 64 KiB limit and an explicit UTF-8 JSON media check. Requests with incompatible transport settings fail before authentication. No JWT middleware runs on this route.
+
+Node's distinct header list must contain exactly one `X-Signature` line. Two comma-separated components supply a safe nonnegative Unix timestamp in seconds and a 64-digit hexadecimal v1 digest. The verifier preserves the timestamp digits and feeds them, a period and the untouched Buffer to HMAC-SHA256 with the exact UTF-8 secret. It validates lengths before comparing decoded buffers with `timingSafeEqual`. Header, time and signature failures share a generic 401. Deployment clocks must agree within the configured tolerance. The default window includes both endpoints at 300 seconds before and after the current whole second.
+
+Only authenticated bytes reach strict UTF-8 decoding, JSON parsing and Zod validation. A shared reviver compares original number tokens with their parsed values before numeric precision can be lost silently. Payment amounts use Decimal equality against the order total. Request fingerprint normalization applies only to order creation. No payment database operation occurs until all input checks pass.
+
+### Atomic payment and replay handling
+
+1. In one interactive transaction take the same parameterized order row lock as status changes. Reject a missing order. Check the exact provider ID before inspecting eligibility so a valid retry of a successful event gets a consistent replay error.
+2. Require the exact amount, PLACED, PENDING and no previous payment time. Sample the shared PostgreSQL clock after locking, insert the event and set `paymentStatus`, `paidAt` and `updatedAt`. Event creation and processing times match the payment time. Failure of either write rolls back both.
+3. Return success only after commit. Payment changes no order status, history, assignment, rider workload or outbox. Restaurant acceptance remains an independent authenticated action. If acceptance locks first while unpaid, it fails and can be retried after payment.
+4. Concurrent requests for one order serialize on that row. A repeated event gets 409 and a different event for an already paid order also gets 409. Different orders can race through their initial lookups. The existing global unique index on `payment_events.provider_event_id` resolves that race across processes and restarts. Only a matching Prisma P2002 for this identity becomes a replay conflict after rollback. Other database failures remain internal errors. No query runs inside a failed transaction.
+
+Deduplication lasts as long as the event records are retained and is independent of timestamp freshness, Redis and process memory. Rejecting replays with 409 means a sender that loses the success response must reconcile the order state. The mock protocol has no external settlement, failed-payment or refund integration. Cancellation that wins the lock first blocks payment. A permitted cancellation after payment preserves the event and PAID state without claiming a refund.
+
 ## Evaluation actor provisioning
 
 The server passes the parsed `ENABLE_EVAL_ENDPOINTS` flag into the application factory. The default is disabled. In that state `POST /api/eval/actors` returns the standard 404 before body parsing or database access. Explicitly enabling the flag in any environment, including production, allows unauthenticated provisioning. Isolate the competition deployment and its synthetic data from real accounts. Disabling the flag and restarting prevents new requests but leaves existing accounts and issued tokens intact.
@@ -106,9 +151,9 @@ One HTTP POST to the compiled production-mode server on Windows 11 with Node.js 
 
 ## API documentation
 
-The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication and orders are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
+The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication, payments and orders are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
 
-`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and all three order operations declare Bearer authentication. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
+`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and all three order operations declare Bearer authentication. The webhook requires a signature header and declares no Bearer security. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
 
 ## Relationships
 
@@ -157,7 +202,7 @@ The unique pairs on orders and triples on offers provide the exact keys PostgreS
 
 ### Money and input boundaries
 
-Unit prices use `numeric(9,2)`. Order totals and future payment amounts use `numeric(12,2)` in rupees. The order JSON parser checks the original numeric literal for lost precision. Zod rejects invalid prices before PostgreSQL can round them. Each line multiplies a Prisma Decimal price by an integer quantity from 1 to 999. Decimal addition produces the total. Totals exceeding 9,999,999,999.99 fail before any write. Zero is valid and leaves payment pending. The serializer converts stored amounts to JSON numbers only at the response boundary. Synthetic assessment prices come from the request. Production pricing would require an authoritative catalogue.
+Unit prices use `numeric(9,2)`. Order totals and payment amounts use `numeric(12,2)` in rupees. The order JSON parser checks the original numeric literal for lost precision. Zod rejects invalid prices before PostgreSQL can round them. Each line multiplies a Prisma Decimal price by an integer quantity from 1 to 999. Decimal addition produces the total. Totals exceeding 9,999,999,999.99 fail before any write. Zero is valid and leaves payment pending. The serializer converts stored amounts to JSON numbers only at the response boundary. Synthetic assessment prices come from the request. Production pricing would require an authoritative catalogue.
 
 The application must normalize and validate email, enforce role and profile compatibility, authorize actors, validate lifecycle transitions and write status history in the same transaction. A foreign key verifies a user exists but cannot establish the user's role. Payment processing must verify the provider signature and replay window before recording the event and applying its effect in one transaction.
 
@@ -194,7 +239,7 @@ stateDiagram-v2
 4. Sample the PostgreSQL clock after lock acquisition, keeping the value at least as recent as prior lifecycle and payment times and advancing `updatedAt` by at least one millisecond. Set only the destination timestamp and applicable cancellation reason. Append one history row with the previous state, destination, authenticated User UUID and the same timestamp. Initial placement uses the order's creation timestamp.
 5. Apply any READY or delivery effects below before committing. A failed write rolls everything back. GET and idempotent placement replay use the same projection, including populated lifecycle timestamps. The transaction contains no network calls to other services, Redis or job publishers.
 
-Future payment and dispatch writers should lock the order first and follow the same relative order for related assignment, offer and rider records. Locking serializes competitors for the same order and deliveries for one rider, while unrelated orders can progress independently. The trade-off is additional database reads and potential lock waits. Test barriers run before exclusive locks to avoid making competitors wait for one another while holding the target row.
+Future dispatch writers should lock the order first and follow the same relative order for related assignment, offer and rider records. Locking serializes competitors for the same order and deliveries for one rider, while unrelated orders can progress independently. The trade-off is additional database reads and potential lock waits. Test barriers run before exclusive locks to avoid making competitors wait for one another while holding the target row.
 
 ### READY and delivery effects
 
@@ -204,7 +249,7 @@ Pickup requires an open assignment and leaves workload unchanged. Delivery compa
 
 ### Integration boundaries
 
-The application currently has no public way to mark payment successful or create assignments. Tests supply PAID, an accepted offer, an open assignment and the initial workload increment through isolated fixtures. A future signed payment webhook must verify the amount and never reopen a cancelled order. Cancellation preserves payment history and status. Refund processing is outside this stage.
+The compiled lifecycle test pays through the signed webhook. Isolated status tests can still seed payment states. Dispatch has no public assignment operation yet, so tests create an accepted offer, open assignment and initial workload increment through fixtures.
 
 ## Planned dispatch work
 

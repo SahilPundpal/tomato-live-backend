@@ -56,16 +56,3 @@ export const orderSchema = z.strictObject({
 });
 
 export type OrderInput = z.infer<typeof orderSchema>;
-
-// Node's JSON reviver exposes the original literal. Reject precision loss
-// before Zod sees a rounded number (e.g. 1.00000000000000001 becoming 1).
-export function orderReviver(
-  _key: string,
-  value: unknown,
-  context?: { source?: string },
-) {
-  if (typeof value !== 'number' || !context?.source) return value;
-  const source = context.source;
-  if (value === 0 && /[1-9]/.test(source.split(/e/i)[0] ?? '')) return null;
-  return new Prisma.Decimal(source).equals(value) ? value : null;
-}

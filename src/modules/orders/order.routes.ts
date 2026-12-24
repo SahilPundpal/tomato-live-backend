@@ -8,7 +8,7 @@ import {
   getOrderHandler,
   statusHandler,
 } from './order.controller.js';
-import { orderReviver } from './order.schemas.js';
+import { exactNumberReviver } from '../../utils/exactNumberReviver.js';
 
 export function orderRouter(auth: AuthDependencies) {
   const router = Router();
@@ -21,7 +21,7 @@ export function orderRouter(auth: AuthDependencies) {
     '/',
     verify,
     requireRole(Role.CUSTOMER),
-    json({ strict: false, reviver: orderReviver }),
+    json({ strict: false, reviver: exactNumberReviver }),
     createOrderHandler(auth.prisma),
   );
   router.post(

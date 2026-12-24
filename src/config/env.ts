@@ -77,6 +77,8 @@ const testServices = services.partial().extend({
 });
 
 const hints: Record<string, string> = {
+  PAYMENT_WEBHOOK_SECRET: 'supply a separate mock provider signing secret',
+  PAYMENT_WEBHOOK_TOLERANCE_SECONDS: 'use whole seconds from 1 to 3600',
   ENABLE_EVAL_ENDPOINTS: 'use true or false',
   JWT_SECRET: 'use 32 random bytes encoded as 64 hexadecimal characters',
   JWT_EXPIRES_IN: 'use a positive duration up to 7 days, such as 30m or 24h',
@@ -116,6 +118,37 @@ export function parseJwtEnv(input: NodeJS.ProcessEnv) {
 }
 
 export type JwtConfig = ReturnType<typeof parseJwtEnv>;
+
+const webhookSettings = z
+  .object({
+    PAYMENT_WEBHOOK_SECRET: z
+      .string()
+      .refine(
+        (value) =>
+          value.trim().length > 0 &&
+          !/^(?:change[_-]?me|replace[_-]?me|placeholder)$/i.test(value.trim()),
+      ),
+    PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z
+      .string()
+      .regex(/^[1-9]\d{0,3}$/)
+      .default('300')
+      .transform(Number)
+      .pipe(z.int().max(3600)),
+    JWT_SECRET: z.string().optional(),
+  })
+  .refine((data) => data.PAYMENT_WEBHOOK_SECRET !== data.JWT_SECRET, {
+    path: ['PAYMENT_WEBHOOK_SECRET'],
+  });
+
+export function parseWebhookEnv(input: NodeJS.ProcessEnv) {
+  const settings = validate(webhookSettings, input);
+  return {
+    secret: settings.PAYMENT_WEBHOOK_SECRET,
+    toleranceSeconds: settings.PAYMENT_WEBHOOK_TOLERANCE_SECONDS,
+  };
+}
+
+export type WebhookConfig = ReturnType<typeof parseWebhookEnv>;
 
 function validate<T>(schema: z.ZodType<T>, input: NodeJS.ProcessEnv): T {
   const result = schema.safeParse(input);

@@ -1,4 +1,6 @@
 import express from 'express';
+import type { WebhookConfig } from './config/env.js';
+import { paymentRouter } from './modules/payments/payment.routes.js';
 import swaggerUi from 'swagger-ui-express';
 import { openApi } from './docs/openapi.js';
 import { errorHandler } from './middleware/errorHandler.js';
@@ -14,6 +16,7 @@ const unavailable = () => Promise.reject(new Error('Service not configured'));
 export function createApp(
   dependencies: ReadinessChecks & {
     auth?: AuthDependencies;
+    webhook?: WebhookConfig;
     enableEvalEndpoints?: boolean;
   } = {
     postgres: unavailable,
@@ -47,7 +50,12 @@ export function createApp(
 
   // Orders inspect original numeric literals before the general JSON parser.
   if (dependencies.auth) app.use('/api/orders', orderRouter(dependencies.auth));
-  // Register any webhook that needs the raw request body before this parser.
+  // Only the webhook consumes raw bytes. Its signature replaces Bearer authentication.
+  if (dependencies.auth && dependencies.webhook)
+    app.use(
+      '/api/payments',
+      paymentRouter(dependencies.auth.prisma, dependencies.webhook),
+    );
   app.use(express.json());
 
   app.get('/health', (_req, res) => {
