@@ -12,6 +12,8 @@ export function createRedis(url: URL) {
     connectTimeout: 1_500,
     commandTimeout: 1_000,
     enableOfflineQueue: false,
+    // A reconnect must not replay an old GPS write with a new ingestion time.
+    autoResendUnfulfilledCommands: false,
     maxRetriesPerRequest: 1,
     retryStrategy: (attempt) => Math.min(attempt * 250, 2_000),
   });

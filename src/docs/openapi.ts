@@ -4,6 +4,7 @@ import { evaluationPaths, evaluationSchemas } from './evaluation.js';
 import { orderPaths, orderSchemas } from './orders.js';
 import { paymentPaths, paymentSchemas } from './payments.js';
 import { response, sharedSchemas } from './schemas.js';
+import { riderPaths, riderSchemas } from './riders.js';
 
 const healthPaths: API.PathsObject = {
   '/health': {
@@ -49,6 +50,7 @@ export function openApi(enabled: boolean): API.Document {
       { name: 'Authentication' },
       { name: 'Orders' },
       { name: 'Payments' },
+      { name: 'Riders' },
       ...(enabled ? [{ name: 'Evaluation' }] : []),
     ],
     paths: {
@@ -56,6 +58,7 @@ export function openApi(enabled: boolean): API.Document {
       ...authPaths,
       ...orderPaths,
       ...paymentPaths,
+      ...riderPaths,
       ...(enabled ? evaluationPaths : {}),
     },
     components: {
@@ -67,6 +70,7 @@ export function openApi(enabled: boolean): API.Document {
         ...authSchemas,
         ...orderSchemas,
         ...paymentSchemas,
+        ...riderSchemas,
         ...(enabled ? evaluationSchemas : {}),
       },
     },

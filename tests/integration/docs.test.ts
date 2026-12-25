@@ -45,6 +45,34 @@ it('validates the default OpenAPI document and protects me and all order operati
       },
     },
     paths: {
+      '/api/riders/{id}/location': {
+        post: {
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              name: 'id',
+              in: 'path',
+              required: true,
+              schema: { format: 'uuid' },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  additionalProperties: false,
+                  properties: {
+                    lat: { minimum: -85.05112878, maximum: 85.05112878 },
+                    lng: { minimum: -180, maximum: 180 },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 200: {}, 400: {}, 401: {}, 403: {}, 404: {}, 503: {} },
+        },
+      },
       '/api/payments/webhook': {
         post: {
           security: [],
@@ -149,6 +177,7 @@ it('validates the default OpenAPI document and protects me and all order operati
     '/api/orders/{id}',
     '/api/orders/{id}/status',
     '/api/payments/webhook',
+    '/api/riders/{id}/location',
     '/health',
     '/ready',
   ]);

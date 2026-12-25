@@ -1,4 +1,9 @@
 const errors = {
+  RIDER_NOT_FOUND: [404, 'Rider not found.'],
+  LOCATION_SERVICE_UNAVAILABLE: [
+    503,
+    'Rider location service is temporarily unavailable.',
+  ],
   INVALID_JSON: [400, 'Malformed JSON body'],
   UNSUPPORTED_MEDIA_TYPE: [415, 'Unsupported body encoding'],
   INVALID_WEBHOOK_SIGNATURE: [401, 'Invalid webhook signature or timestamp.'],

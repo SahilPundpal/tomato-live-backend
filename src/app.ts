@@ -9,6 +9,8 @@ import { authRouter } from './modules/auth/auth.routes.js';
 import type { AuthDependencies } from './modules/auth/auth.service.js';
 import { evaluationRouter } from './modules/evaluation/evaluation.routes.js';
 import { orderRouter } from './modules/orders/order.routes.js';
+import type { LocationStore } from './modules/riders/rider.location.js';
+import { riderRouter } from './modules/riders/rider.routes.js';
 import { readiness, type ReadinessChecks } from './readiness.js';
 
 const unavailable = () => Promise.reject(new Error('Service not configured'));
@@ -17,6 +19,7 @@ export function createApp(
   dependencies: ReadinessChecks & {
     auth?: AuthDependencies;
     webhook?: WebhookConfig;
+    locations?: LocationStore;
     enableEvalEndpoints?: boolean;
   } = {
     postgres: unavailable,
@@ -55,6 +58,11 @@ export function createApp(
     app.use(
       '/api/payments',
       paymentRouter(dependencies.auth.prisma, dependencies.webhook),
+    );
+  if (dependencies.auth && dependencies.locations)
+    app.use(
+      '/api/riders',
+      riderRouter(dependencies.auth, dependencies.locations),
     );
   app.use(express.json());
 

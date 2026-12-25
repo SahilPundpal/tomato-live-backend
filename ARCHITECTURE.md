@@ -11,6 +11,9 @@ flowchart LR
     App --> Ready[Readiness]
     Ready --> Pool[Shared pg.Pool]
     Ready --> Redis[(Redis)]
+    App --> Locations[Rider locations]
+    Locations --> Auth
+    Locations --> Redis
     App --> Auth[Authentication]
     Auth --> Prisma
     App --> Orders[Order placement, retrieval and transitions]
@@ -29,7 +32,7 @@ The server validates configuration before listening. Importing the Express app o
 
 A one-second limit on every query would also affect future transactions. Only the readiness query retains that client limit. Each readiness probe has a 2.5-second overall deadline, including pool wait. A probe deadline bounds the HTTP response and does not cancel underlying work. Pool acquisition allows three seconds and PostgreSQL statements have a ten-second limit. Prisma interactive transactions have a three-second maximum wait and a ten-second timeout. Tune these limits and the aggregate pool size against deployment connection budgets and measured latency before scaling.
 
-PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis currently provides connectivity and persistence checks. Future Redis GEO data will hold frequent rider positions, and future queue clients will use separate connections as needed. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
+PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis stores latest rider positions and heartbeats. Future queue clients will use separate connections as needed. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
 
 ## Authentication and authorization
 
@@ -151,17 +154,58 @@ The server passes the parsed `ENABLE_EVAL_ENDPOINTS` flag into the application f
 3. The existing JWT utility signs batches of up to 32 users before any transaction begins. Every subject is `User.id`. The response uses `User.id` for customers, `Rider.id` for riders and `Restaurant.id` for restaurants. The latter two match the profile fields in `/api/auth/me`.
 4. The shared Prisma Client runs a single `$transaction` with at most three `createMany` operations, inserting users first and then each nonempty profile group. Any failed insert rolls back the entire batch, including uniqueness conflicts. The controller sends the prepared response only after commit, with `Cache-Control: no-store`. Unexpected failures use the generic error handler.
 
-Repeated requests provision distinct identities, so retrying after a lost response can create another batch. The per-request limits do not bound aggregate traffic. Provisioning writes no rider locations or orders. Dispatch eligibility will require a fresh location ping through a future endpoint.
+Repeated requests provision distinct identities, so retrying after a lost response can create another batch. The per-request limits do not bound aggregate traffic. Provisioning writes no rider locations or orders. A rider can send the first authenticated location ping immediately.
 
 ### Local actor provisioning measurement
 
 One HTTP POST to the compiled production-mode server on Windows 11 with Node.js 22.18.0, Prisma 7.10.1 and the isolated Docker PostgreSQL 16 and Redis 7.4 services returned **HTTP 200 in 1,245.33 ms**. Timing covered the loopback request through parsing the JSON response. The request created 100 riders at capacity 2, 10 restaurants and 300 customers near (21.2514, 81.6296). Subsequent checks verified the stored relationships, all token subjects and a successful profile lookup per role. Cleanup targeted those identities only. This single measurement covers provisioning only. Dispatch performance and sustained throughput remain unmeasured.
 
+## Rider location ingestion
+
+```mermaid
+sequenceDiagram
+    participant R as Rider
+    participant API as Express
+    participant DB as PostgreSQL
+    participant Cache as Redis
+    R->>API: POST /api/riders/{id}/location with JWT and lat/lng
+    API->>API: Verify JWT
+    API->>DB: Read current user and rider identity
+    API->>API: Require active owner, validate UUID and coordinates
+    API->>Cache: EVAL on GEO and heartbeat keys
+    Cache->>Cache: Check types, TIME, GEOADD, ZADD
+    Cache-->>API: Unix milliseconds
+    API-->>R: 200 with original point and ISO last_seen_at
+```
+
+A rider sends a position every five seconds, including when stationary. At that cadence 100 riders average 20 pings per second. Each request with a valid token still incurs the existing Prisma identity lookup. Loading a related rider can involve multiple SQL reads. The controller uses `req.user.riderId` and `riderIsActive` from this lookup. It performs no further profile lookup and writes no coordinates, heartbeats or location history to PostgreSQL. An account change between authentication and the Redis write can take effect on the next request.
+
+### Latest state and ordering
+
+The server injects one store backed by its existing ioredis client. Tests, smoke checks and benchmarks use random prefixes on the isolated Redis instance. Both keys share the `{riders}` hash tag so multi-key scripts target one cluster slot.
+
+| Key                         | Member             | Value                                            |
+| --------------------------- | ------------------ | ------------------------------------------------ |
+| `tomato:{riders}:geo`       | Rider profile UUID | Redis GEO position encoded as a sorted-set score |
+| `tomato:{riders}:last_seen` | Same UUID          | Unix milliseconds from Redis TIME                |
+
+The store validates the UUID and point before issuing one bounded Lua script. The script checks that both keys are absent or sorted sets before mutation. It computes seconds × 1,000 + floor(microseconds ÷ 1,000), writes longitude before latitude in GEOADD and refreshes ZADD even if GEOADD returns zero. Other clients cannot observe intervening steps. Redis does not undo earlier writes on script errors, so a type mismatch fails before either write. No shared key expires. Each rider uses at most one member per index.
+
+The last ping processed by Redis wins across application instances. Multiple updates in one millisecond can share a timestamp. There is no trusted device sequence number. An older packet arriving late can replace a newer device position. The API echoes the input coordinates. GEOPOS decodes an approximate point from the GEO index, and the tests allow 0.000005 degrees per axis.
+
+### Internal queries and failure handling
+
+`getRiderLocation` reads GEOPOS and ZSCORE in one script so the two values describe one snapshot. Missing data returns null. `findNearbyRiders` runs GEOSEARCH from longitude and latitude with a positive radius up to 100,000 metres. It requests ASC, WITHDIST and WITHCOORD. COUNT defaults to 100 and callers can expand it up to 10,000 to examine more candidates. The search omits ANY to preserve nearest-first selection. These internal methods have no public read endpoint. Restaurant latitudes outside ±85.05112878 remain valid for provisioning, but the search rejects them. Such locations require a separate geographic strategy.
+
+A disconnected client, recognized connection failure or one-second command timeout produces a generic 503. The client reconnects in the background. Offline queuing and automatic resending of unacknowledged commands are disabled to avoid replaying an old position on recovery. A timeout can mean the reply was lost after a successful write. Riders should send their current position on the next interval. Unexpected errors such as a wrong Redis key type return a generic 500. Liveness remains independent of Redis, and readiness probes the shared client.
+
+GEO membership alone says nothing about freshness, capacity or eligibility. A rider silent for 60 seconds can still appear in these results. Offline exclusion, stale member cleanup and eligibility checks remain planned. No dispatcher consumes these candidates yet.
+
 ## API documentation
 
-The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication, payments and orders are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
+The factory builds one OpenAPI 3.0.3 document per app from typed modules in `src/docs`. Shared schemas, health checks, authentication, payments, orders and rider location updates are always documented. The same decision that mounts evaluation includes its tag, path and schemas. New modules can add paths and schemas to `openapi.ts`. These definitions compile with the application and require no runtime source scanning.
 
-`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile and all three order operations declare Bearer authentication. The webhook requires a signature header and declares no Bearer security. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
+`/docs` serves Swagger UI and its assets locally. It loads `/openapi.json` and uses the same-origin server `/`. The profile, rider location and all three order operations declare Bearer authentication. The webhook requires a signature header and declares no Bearer security. Authorization persistence and remote validation are disabled. Tests validate both flag states with Swagger Parser and check key contract fields against the expected API.
 
 ## Relationships
 

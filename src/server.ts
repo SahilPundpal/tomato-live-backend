@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { createDatabase } from './config/database.js';
 import { parseEnv, parseJwtEnv, parseWebhookEnv } from './config/env.js';
 import { createRedis } from './config/redis.js';
+import { createLocationStore } from './modules/riders/rider.location.js';
 
 const env = parseEnv(process.env);
 const jwt = parseJwtEnv(process.env);
@@ -11,6 +12,7 @@ const redis = createRedis(env.REDIS_URL);
 const app = createApp({
   postgres: database.check,
   redis: redis.check,
+  locations: createLocationStore(redis.client),
   auth: { prisma: database.prisma, jwt },
   webhook,
   enableEvalEndpoints: env.ENABLE_EVAL_ENDPOINTS,

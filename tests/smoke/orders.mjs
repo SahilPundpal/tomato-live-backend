@@ -7,6 +7,7 @@ import { createApp } from '../../dist/app.js';
 import { createDatabase } from '../../dist/config/database.js';
 import { parseEnv } from '../../dist/config/env.js';
 import { createRedis } from '../../dist/config/redis.js';
+import { createLocationStore } from '../../dist/modules/riders/rider.location.js';
 import { verifyToken } from '../../dist/utils/jwt.js';
 
 // Exercise the built application on an ephemeral loopback port with the same
@@ -24,7 +25,12 @@ const webhook = {
 const database = createDatabase(env.DATABASE_URL);
 const { prisma } = database;
 const redis = createRedis(env.REDIS_URL);
+const locations = createLocationStore(
+  redis.client,
+  'tomato:smoke:' + randomUUID(),
+);
 const app = createApp({
+  locations,
   postgres: database.check,
   redis: redis.check,
   auth: { prisma, jwt },
@@ -66,6 +72,7 @@ try {
   );
   assert.ok(
     spec.paths['/api/orders']?.post &&
+      spec.paths['/api/riders/{id}/location']?.post &&
       spec.paths['/api/payments/webhook']?.post &&
       spec.paths['/api/orders/{id}']?.get &&
       spec.paths['/api/orders/{id}/status']?.post,
@@ -81,7 +88,7 @@ try {
   const actors = await (
     await call('/api/eval/actors', 200, {
       body: {
-        riders: 1,
+        riders: 2,
         restaurants: 1,
         customers: 2,
         rider_capacity: 2,
@@ -99,6 +106,28 @@ try {
   const [owner, other] = actors.customers;
   const restaurant = actors.restaurants[0];
   const rider = actors.riders[0];
+  const locationPath = '/api/riders/' + rider.id + '/location';
+  const firstPing = await (
+    await call(locationPath, 200, { token: rider.token, body: near })
+  ).json();
+  assert.equal(firstPing.rider_id, rider.id);
+  assert.equal(firstPing.lat, near.lat);
+  assert.equal(firstPing.lng, near.lng);
+  const moved = { lat: near.lat + 0.001, lng: near.lng - 0.002 };
+  const secondPing = await (
+    await call(locationPath, 200, { token: rider.token, body: moved })
+  ).json();
+  assert.ok(
+    Date.parse(secondPing.last_seen_at) >= Date.parse(firstPing.last_seen_at),
+  );
+  await call(locationPath, 403, { token: owner.token, body: near });
+  await call(locationPath, 404, { token: actors.riders[1].token, body: near });
+  const stored = await locations.getRiderLocation(rider.id);
+  assert.equal(stored.riderId, rider.id);
+  assert.ok(Math.abs(stored.lat - moved.lat) < 0.000005);
+  assert.ok(Math.abs(stored.lng - moved.lng) < 0.000005);
+  assert.equal(stored.lastSeenAt, Date.parse(secondPing.last_seen_at));
+  console.log('Rider movement, ownership and heartbeat verified');
   const options = {
     token: owner.token,
     key: randomUUID(),
@@ -311,6 +340,11 @@ try {
     await new Promise((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())),
     );
+    if (redis.client.status === 'ready') {
+      const { geo, lastSeen } = locations.keys;
+      await redis.client.del(geo, lastSeen);
+      assert.equal(await redis.client.exists(geo, lastSeen), 0);
+    }
     if (subjects.length) {
       const users = { in: subjects };
       const where = { customerId: users };

@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks and status updates. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -32,7 +32,7 @@ Open [health](http://localhost:3000/health) and [readiness](http://localhost:300
 
 ## Local services
 
-PostgreSQL is the intended store for durable orders and transactional assignments. Redis will support short-lived location data and dispatch queues. The app runs on the host. Compose project `tomato-live` binds every published port to `127.0.0.1`.
+PostgreSQL is the intended store for durable orders and transactional assignments. Redis stores the latest rider locations and heartbeats. The app runs on the host. Compose project `tomato-live` binds every published port to `127.0.0.1`.
 
 | Service         | Host port | Purpose                                           |
 | --------------- | --------- | ------------------------------------------------- |
@@ -101,6 +101,7 @@ npm run db:test:status
 npm run test:infra
 npm run build
 npm run test:smoke
+npm run bench:locations
 npm run infra:test:down
 ```
 
@@ -108,7 +109,7 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. To simulate dispatch it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. To simulate dispatch it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
@@ -116,7 +117,7 @@ For status updates, run `npx vitest run tests/infra/status-concurrency.test.ts` 
 
 Run `npx vitest run tests/unit/payment.test.ts` without Docker for signature and clock checks. With dedicated services up, run `npx vitest run tests/infra/payment-concurrency.test.ts` to repeat the payment races, restart and recovery checks.
 
-Local payment reliability verification passed 254 ordinary tests and 353 infrastructure tests. Both standard infrastructure runs passed and left zero fixture rows or other test database connections. The 14 payment concurrency and recovery tests passed in three focused runs. Ten simultaneous copies of one signed event produced one HTTP 200, nine HTTP 409 responses and one stored payment. These checks cover local correctness. Production throughput remains unmeasured.
+The earlier payment reliability check passed 254 ordinary tests and 353 infrastructure tests. Both standard infrastructure runs passed and left zero fixture rows or other test database connections. The 14 payment concurrency and recovery tests passed in three focused runs. Ten simultaneous copies of one signed event produced one HTTP 200, nine HTTP 409 responses and one stored payment. These checks cover local correctness. Production throughput remains unmeasured.
 
 For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
@@ -158,7 +159,43 @@ The HTTP 200 response has `Cache-Control: no-store`. Placeholders below stand fo
 
 All fields are required. To bound resource use, each count accepts integers from 0 to 1,000 and `rider_capacity` accepts integers from 1 to 100. The simulator example uses 100 riders, 10 restaurants and 300 customers with capacity 2. Each zero count produces an empty array. Three zeros skip database work. Coordinates must be finite numbers with latitude from −90 to 90 and longitude from −180 to 180. Numeric strings, extra fields and role overrides return HTTP 400 `VALIDATION_ERROR`. There is no ADMIN option.
 
-Each call creates fresh active accounts with no password. Use their tokens immediately with `/api/auth/me`. JWT subjects always identify users. Customer IDs match `user.id`, rider IDs match `user.riderId` and restaurant IDs match `user.restaurantId`. Restaurant pickup points are within approximately 500 metres of `near`. Riders start with zero active orders and reserved offers. They will need valid location updates before dispatch eligibility. Location ingestion and dispatch are future work.
+Each call creates fresh active accounts with no password. Use their tokens immediately with `/api/auth/me`. JWT subjects always identify users. Customer IDs match `user.id`, rider IDs match `user.riderId` and restaurant IDs match `user.restaurantId`. Restaurant pickup points are within approximately 500 metres of `near`. Riders start with zero active orders and reserved offers. Use their profile IDs and tokens for the location endpoint below.
+
+## Rider location pings
+
+Use `riders[0].id` and the matching `riders[0].token` returned by `POST /api/eval/actors`. The path takes the rider profile UUID. The JWT subject identifies the user account. Send the current position every five seconds, even when stopped. Pings require no idempotency key.
+
+```http
+POST /api/riders/83a2a597-88c7-4d92-86db-a0840d23f449/location
+Authorization: Bearer <rider token>
+Content-Type: application/json
+
+{"lat":21.2514,"lng":81.6296}
+```
+
+HTTP 200 echoes the submitted coordinates and returns the server heartbeat.
+
+```json
+{
+  "rider_id": "83a2a597-88c7-4d92-86db-a0840d23f449",
+  "lat": 21.2514,
+  "lng": 81.6296,
+  "last_seen_at": "2026-12-24T10:12:34.567Z"
+}
+```
+
+- Send exactly two finite JSON numbers. Latitude must be within ±85.05112878 and longitude within ±180, inclusive. Invalid coordinates, extra fields and invalid path UUIDs return 400.
+- Missing or invalid credentials and inactive accounts return 401. Other roles receive 403. Another rider's profile, a missing profile or an inactive profile returns 404.
+- Redis GEO retains one latest position per profile in `tomato:{riders}:geo`. The accompanying `tomato:{riders}:last_seen` sorted set stores Redis time in milliseconds. Sending the same point refreshes the heartbeat. The last ping ingested wins, including delayed packets.
+- Location service outages return 503. Send a current point when service resumes. The server performs a database-backed authentication lookup on each ping and writes location data only to Redis.
+
+**M3 is partially implemented.** Internal nearby search returns geographic candidates. The 60-second silence rule, stale cleanup and dispatch eligibility checks remain pending. The API exposes no rider location listing.
+
+### Local location benchmark
+
+With the dedicated test services running and migrations applied, run `npm run build` and `npm run bench:locations`. The compiled loopback app creates 100 evaluation riders and sends three rounds of authenticated pings with five seconds between scheduled round starts. Timing excludes actor creation, final position checks and cleanup. Reported request latency includes reading the JSON response. The benchmark checks correctness without setting a latency threshold.
+
+In one local run, all 300 requests succeeded with zero failures in 10.94 seconds including the intervals. Mean request latency was 908.10 ms, median 852.66 ms, p95 1,363.63 ms and maximum 1,390.85 ms. Redis held 100 unique GEO members and 100 unique heartbeats. All 100 final positions matched within 0.000005 degrees per axis. These measurements describe synchronized local bursts. Production throughput remains unmeasured.
 
 ## Orders
 
@@ -499,6 +536,7 @@ src/
   modules/evaluation/        Simulator account generation and nearby pickup points
   modules/orders/            Placement, money, access checks and serialization
   modules/payments/          Raw webhook, signature checks and payment transaction
+  modules/riders/            Rider pings, Redis heartbeats and nearby search
   docs/                      OpenAPI paths, schemas and example payloads
   types/express.d.ts         Typed request identity
   utils/                     Password, JWT and public error utilities
@@ -519,6 +557,9 @@ tests/
   unit/order.fingerprint.test.ts Normalization and previous hash compatibility
   unit/orders.test.ts        Monetary limits, validation and public order JSON
   smoke/orders.mjs           Compiled HTTP flow against isolated services
+  smoke/locations.mjs        Compiled rider benchmark against isolated services
+  infra/rider-location.test.ts Authorization, geographic queries and failure recovery
+  infra/rider-location-concurrency.test.ts Shared Redis and concurrent updates
   infra/auth.fixtures.ts     Isolated test identities and cleanup
   infra/register.test.ts     Registration and duplicate races
   infra/login.test.ts        Login and current profile
@@ -552,3 +593,4 @@ tsconfig.build.json          Application-only build
 - Codex wrote the status tests and implementation, added payment and assignment checks, transactional history, READY events and capacity release, extended Swagger and the smoke test, and verified rollback and competing requests against isolated PostgreSQL.
 - Codex wrote failing webhook and OpenAPI tests, implemented signed mock payments, extracted shared numeric and locking helpers, and updated the compiled lifecycle test and documentation. The integration tests exercise PostgreSQL with synthetic provider events. No external payment service was involved.
 - Codex reviewed order and payment behavior, limited infrastructure file concurrency, batched fixture cleanup, and added PostgreSQL tests for overlapping notifications, cancellation, acceptance, independent pools, restart and recovery. The test harness controls lock order while PostgreSQL performs all row locks and writes.
+- Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. Offline exclusion and dispatch remain pending.
