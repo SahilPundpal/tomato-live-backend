@@ -5,6 +5,7 @@ import type { DispatchConfig } from './config.js';
 import {
   eligibleEvent,
   type DispatchJob,
+  type ExpirationJob,
   type DispatchDecision,
 } from './processor.js';
 
@@ -12,7 +13,11 @@ const name = 'dispatch';
 export const jobId = (eventId: string) => 'dispatch-' + eventId;
 
 export function createDispatchQueue(url: URL, config: DispatchConfig) {
-  const queue = new Queue<DispatchJob, void, typeof name>(name, {
+  const queue = new Queue<
+    DispatchJob | ExpirationJob,
+    void,
+    'dispatch' | 'expire'
+  >(name, {
     prefix: config.prefix,
     connection: {
       ...redisOptions(url),
@@ -40,15 +45,33 @@ export function createDispatchWorker(
   url: URL,
   config: DispatchConfig,
   processJob: (input: unknown) => Promise<DispatchDecision>,
+  queue: ReturnType<typeof createDispatchQueue>,
 ) {
-  const worker = new Worker<DispatchJob, void, typeof name>(
+  const worker = new Worker<
+    DispatchJob | ExpirationJob,
+    void,
+    'dispatch' | 'expire'
+  >(
     name,
     async (job, token) => {
       try {
         const result = await processJob(job.data);
         if (result.kind === 'skip') return;
-        // Keep the same durable job, without spending a failure attempt or storing GPS data.
-        await job.moveToDelayed(Date.now() + 300000, token);
+        if (result.kind === 'offered') {
+          await queue.add(
+            'expire',
+            { offerId: result.offerId },
+            {
+              jobId: 'expire-' + result.offerId,
+              delay: Math.max(0, result.expiresAt.getTime() - Date.now()),
+            },
+          );
+          return;
+        }
+        const delay =
+          result.delayMs ??
+          Math.min(30000, 2000 * 2 ** Math.min(4, job.attemptsStarted - 1));
+        await job.moveToDelayed(Date.now() + Math.max(50, delay), token);
       } catch (error) {
         if (error instanceof UnrecoverableError) throw error;
         throw new Error('Dispatch processing failed', { cause: error });
@@ -84,6 +107,7 @@ export async function recoverDispatch(
   prisma: PrismaClient,
   queue: ReturnType<typeof createDispatchQueue>,
   eventId: string,
+  automatic = false,
 ) {
   const event = await eligibleEvent(prisma, eventId);
   if (event?.status !== 'PROCESSED') return 'ineligible';
@@ -94,6 +118,14 @@ export async function recoverDispatch(
   }
   const state = await job.getState();
   if (state !== 'failed' && state !== 'completed') return 'already queued';
+  if (automatic) {
+    // Throttle repeated failures across replicas without holding a lock over Redis.
+    const claimed = await prisma.$executeRaw`
+      UPDATE dispatch_outbox SET updated_at=clock_timestamp()
+      WHERE id=${eventId}::uuid AND status='PROCESSED'
+        AND updated_at < clock_timestamp()-interval '30 seconds'`;
+    if (!claimed) return 'cooldown';
+  }
   await job.retry(state, {
     resetAttemptsMade: true,
     resetAttemptsStarted: true,

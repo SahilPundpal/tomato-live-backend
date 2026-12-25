@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. A background relay and worker deliver READY events and select candidates. Refunds, rider assignment APIs, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. A background relay and worker deliver READY events, reserve capacity and expire rider offers. Refunds, rider assignment APIs, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -33,7 +33,8 @@ flowchart LR
     Worker --> Selection[Nearest eligible riders]
     Selection --> Redis
     Selection --> Prisma
-    Worker -->|Defer unfinished work| Queue
+    Worker -->|Reserve or release| DB
+    Worker -->|Expiry or retry| Queue
 ```
 
 The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. The server entry point owns one relay and worker per process. Development watch restarts the process. No worker is registered by route imports. Shutdown stops polling, cleanup, HTTP intake and new worker jobs. It waits for outstanding operations and closes the dedicated BullMQ connections before closing the shared Redis client and Prisma pool. A 30-second deadline bounds the drain. A forced exit relies on lease and stalled-job recovery.
@@ -228,7 +229,7 @@ The timer starts only in the server entry point. It skips ticks while a batch is
 
 These are batched reads. Redis operations do not scale one network round trip per rider, and stale or excluded batches need no profile query. The 40-rider integration case with 39 full profiles required two profile lookups for batches of 32 and 8. Expansion rereads the geographic prefix, and a dense area can have eligible riders or additional ties beyond the hard cap. Redis failures abort selection. There is no fallback to cached availability.
 
-Presence and workload can change again after the last check. No transaction spans Redis and PostgreSQL. A future dispatch operation must recheck freshness, ownership, activity and capacity and atomically reserve a slot in its database transaction. This service only reads state and creates no offers or assignments.
+Presence and workload can change again after the last check. Selection only reads state. Dispatch confirms the heartbeat and GEO cell again immediately before locking. No PostgreSQL transaction waits on Redis. A rider may still move or disconnect between stores. PostgreSQL serializes the capacity decision.
 
 ## API documentation
 
@@ -320,47 +321,74 @@ stateDiagram-v2
 4. Sample the PostgreSQL clock after lock acquisition, keeping the value at least as recent as prior lifecycle and payment times and advancing `updatedAt` by at least one millisecond. Set only the destination timestamp and applicable cancellation reason. Append one history row with the previous state, destination, authenticated User UUID and the same timestamp. Initial placement uses the order's creation timestamp.
 5. Apply any READY or delivery effects below before committing. A failed write rolls everything back. GET and idempotent placement replay use the same projection, including populated lifecycle timestamps. The transaction contains no network calls to other services, Redis or job publishers.
 
-Future dispatch writers should lock the order first and follow the same relative order for related assignment, offer and rider records. Locking serializes competitors for the same order and deliveries for one rider, while unrelated orders can progress independently. The trade-off is additional database reads and potential lock waits. Test barriers run before exclusive locks to avoid making competitors wait for one another while holding the target row.
+Dispatch writers lock the order first and follow the same relative order for related assignment, offer and rider records. Locking serializes competitors for the same order and deliveries for one rider, while unrelated orders can progress independently. The trade-off is additional database reads and potential lock waits. Test barriers run before exclusive locks to avoid making competitors wait for one another while holding the target row.
 
 ### READY and delivery effects
 
-Only ACCEPTED → READY inserts an `ORDER_READY` outbox row with PENDING status, zero attempts and an availability time for immediate processing. The transition lock and state check admit one initial event, leaving room for future redispatch events. The transaction records durable intent. It never selects a rider or publishes a job.
+ACCEPTED → READY inserts an `ORDER_READY` outbox row with PENDING status, zero attempts and an availability time for immediate processing. The transition lock and state check admit one initial event, and each later expiry can create a fresh event. The transaction records durable intent. It never selects a rider or publishes a job.
 
 Pickup requires an open assignment and leaves workload unchanged. Delivery compares the locked rider's active count with their open assignment count. A mismatch returns 409 and rolls back the transition. Guarded updates set `completedAt` once, matching `deliveredAt`, and decrement a positive active count once. Both must affect one row. Reservations and other assignments are preserved. The next delivery waiting on the rider sees the previous commit before recounting.
 
 ### Integration boundaries
 
-The compiled lifecycle test pays through the signed webhook. Isolated status tests can still seed payment states. Dispatch has no public assignment operation yet, so tests create an accepted offer, open assignment and initial workload increment through fixtures.
+The compiled lifecycle test pays through the signed webhook, waits for a real PENDING offer, then reads it via the rider API. Only the transition from offer to assignment is simulated by a database fixture. Isolated order tests can still seed payment, offer and assignment state.
 
 ## Dispatch delivery and recovery
+
+```mermaid
+sequenceDiagram
+    participant HTTP as Order API
+    participant DB as PostgreSQL
+    participant Relay
+    participant Queue as BullMQ
+    participant Worker
+    participant GEO as Redis GEO
+    HTTP->>DB: Commit READY, history and event
+    Relay->>DB: Claim due work and commit
+    Relay->>Queue: Publish by event UUID
+    Relay->>DB: Acknowledge publication
+    Queue->>Worker: Dispatch
+    Worker->>GEO: Search near restaurant and verify heartbeat
+    Worker->>DB: Lock, recheck, reserve and insert PENDING
+    Worker->>Queue: Delay expiry by offer UUID
+    Queue->>Worker: Expire
+    Worker->>DB: Lock, check clock, expire, release and enqueue redispatch
+    Relay->>Queue: Publish new event for next rider
+```
 
 ### Publication
 
 1. The HTTP transaction commits an order, history and event together. The restaurant can finish its request even when Redis is unavailable or candidate lookup is slow. A relay that starts later finds the durable event.
 2. Once the producer connects, each process runs one poll at a time. A single PostgreSQL statement selects due PENDING rows and expired PROCESSING rows in due-time and UUID order using `FOR UPDATE SKIP LOCKED`. It sets PROCESSING, increments attempts and returns the new expiry and attempt. PostgreSQL supplies the clock. This statement commits before any Redis call. Other instances can take different rows.
-3. The relay publishes the bounded batch concurrently and waits for every result before the next poll. Each job carries only `{ eventId, orderId }` and uses `dispatch-<event UUID>` as its BullMQ ID. A later, distinct event for the same order would have a different ID.
+3. The relay publishes the bounded batch concurrently and waits for every result before the next poll. Each dispatch job carries only `{ eventId, orderId }` and uses `dispatch-<event UUID>` as its BullMQ ID. Every redispatch gets a new event UUID. Expiry jobs carry only the offer ID and use `expire-<offer UUID>`.
 4. Only a confirmed queue write allows PROCESSED. Both acknowledgement and retry require the matching event, PROCESSING status, attempt and exact unexpired lease. A failed publication returns the row to PENDING with a fixed error and a one-second exponential delay capped at five minutes. Publication retries continue while needed. Failure to finalize leaves the lease recoverable.
 
 ### Worker and failure windows
 
 Delivery is at least once. A timeout can conceal a successful write. A crash after publish but before acknowledgement can also cause replay. A retained job ID suppresses another insertion, but removal or Redis loss ends that protection. The worker may run before acknowledgement, so it checks the event and order together regardless of relay status. Invalid payloads fail without automatic retries. Missing or mismatched events, unpaid or non-READY orders, assignments and pending offers stop processing.
 
-The processor passes restaurant coordinates to `findNearestEligibleRiders`. It returns an advisory list to the worker, which moves the same job to delayed for five minutes even when the list is empty. This uses the job lock token and BullMQ's delayed signal. It spends no failure attempts, stores no rider locations in the job and records no dispatch success. Every later delivery starts from current state. A future offer transaction must recheck under lock. Delayed work consumes Redis memory until resolved.
+The processor checks that the event is the latest ORDER_READY for the order and passes the restaurant coordinates to `findNearestEligibleRiders`. The default `DISPATCH_RADIUS_METRES` is 5,000. Selection first excludes riders in the last 10,000 offers. If every available alternative was tried, the next rotation starts with the least recently offered rider. Candidates retain distance order for ties. A delivery attempts at most ten candidates and tries the next on stale position, ineligibility or lost capacity. If none can be reserved, the job moves to delayed with its lock token for 2, 4, 8, 16 and then 30 seconds. This spends no failure attempts.
 
-If a worker dies, its job lock expires and BullMQ's stalled-job check can make the job available again. Repeated stalls or exhausted processing retries can leave failed jobs. Automatic retries use exponential backoff. Failed and completed retention is bounded by count. A Redis loss after PROCESSED leaves no pending publication in PostgreSQL. Use Redis persistence and a no-eviction policy, monitor overdue leases, failed jobs and READY age, and follow the [operator replay procedure](README.md#recover-dispatch-work) after an incident. Recovery uses the durable event and checks eligibility again. There is no automatic sweep of acknowledged events.
+If a worker dies, its job lock expires and BullMQ's stalled-job check can make the job available again. Repeated stalls or exhausted processing retries can leave failed jobs. Automatic retries use exponential backoff. Failed and completed retention is bounded by count. A Redis loss after PROCESSED leaves no pending publication in PostgreSQL. Use Redis persistence and a no-eviction policy, monitor overdue leases, failed jobs and READY age, and follow the [operator replay procedure](README.md#recover-dispatch-work) after an incident. Recovery uses the durable event and checks eligibility again. Automatic recovery also covers acknowledged events.
 
 The [configuration and startup guide](README.md#asynchronous-dispatch) lists validated limits. Run `npm run dev` or build and use `npm start` for one application instance.
 
-### Future reservation and acceptance
+### Reservation, expiry and recovery
 
-Use a consistent locking order for the order, rider and offer rows in all competing transactions. Recheck eligibility after locks are acquired.
+1. Recheck the heartbeat and the in-radius GEO cell before starting each transaction. Lock the order with FOR UPDATE. Check the latest event again, paid READY state, no assignment and no PENDING offer. A pending row awaiting expiry still owns a slot and prevents another insertion. Lock only one candidate per transaction. Lock the rider for update and its associated account for share. Require an active rider profile and an active RIDER user.
 
-1. Confirm that the order is still eligible and unassigned. Reserve capacity only if active plus reserved is below capacity. Increment the reservation counter and insert the pending offer together, using a 30-second window.
-2. Accept only a pending offer owned by the authenticated rider before its deadline. Check the current database clock after locking, the reservation, rider availability, capacity and absence of another assignment. Mark the offer accepted, create the matching assignment and convert one reservation to one active slot atomically.
-3. Expiry, rejection and cancellation must conditionally change a still-pending offer and release its reservation exactly once. The status service already releases active capacity on delivery. The current order policy disallows cancellation after READY.
-4. Two active deliveries can share one rider within capacity. Route compatibility and batching policy remain application decisions.
+2. Increment `reserved_offer_count` conditionally on `active_order_count + reserved_offer_count < capacity`. Read PostgreSQL `clock_timestamp()` at millisecond precision after locking. Use the same instant for creation and offered time and add exactly 30,000 ms for expiry. Insert the PENDING row and commit together. Constraints enforce nonnegative counters, combined workload at most capacity, expiry after offer time and one pending offer per order. Insertion failure rolls back the increment. There is no assignment write.
+3. After commit, enqueue a delayed expiry job. The queue's timer is a wakeup. The handler locks the order, the exact PENDING offer and its rider in that order. It samples the database clock after locking. An early job waits for the remaining interval. At or after the deadline, conditionally mark the row EXPIRED, decrement one positive reservation and insert a new ORDER_READY event for a still-eligible order in the same transaction. A missing reservation aborts all three changes. Duplicate timers see a terminal row. An old timer can never act on a new offer ID.
+4. Every two seconds, reconciliation visits at most `DISPATCH_BATCH` rows per index, independently for pending expiry and READY orders. Each pass fixes a database time cutoff and advances by timestamp and UUID even past healthy or failed rows, then wraps. The expiry sweep can run without Redis. It closes the crash window between reservation commit and timer creation. The redispatch event survives a crash between expiration and publication.
+5. For each paid unassigned READY order without a pending offer, inspect the latest event. Preserve pending and leased work. Restore a missing or failed event under the order lock. Republish a missing Redis job under its original ID. Leave waiting, active and delayed jobs alone. Retry completed or failed jobs only after a conditional 30-second cooldown on the published event across replicas. Queue operations execute outside database transactions. Redis loss also removes positions, so riders must resume heartbeats.
 
-Counter checks protect the numeric bounds. They cannot reconcile counters with rows in other tables. The offer indexes alone permit one pending and one accepted row simultaneously. Future dispatch must check the assignment and order state before creating another offer. These guarantees require transactional services and later race tests.
+### Rider offer reads and remaining limits
+
+`GET /api/riders/:id/offers` requires the active rider's own profile UUID and a Bearer token. The no-store response contains only `offer_id` and `order_id` pairs for PENDING rows with `expires_at > clock_timestamp()`, ordered by deadline and offer ID. It returns an empty array inside `offers` when none qualify. This query uses the rider, status and expiry index and needs no Redis read.
+
+The API cutoff is exact. Capacity release and redispatch can lag under load or during outages. Long-lived READY orders accumulate history. Database checks protect the numeric bounds, while the transaction maintains the relationship between counters and offers. Acceptance, creation of an assignment and conversion to active workload remain future work. The current status policy disallows cancellation after READY.
+
+Codex assisted with the transaction design, implementation, tests, documentation and local measurements. The integration tests use isolated services and controlled state for most deadlines, plus one real 30-second queue cycle.
 
 ## Migration and dependency decisions
 

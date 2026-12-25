@@ -59,7 +59,7 @@ export function createApp(
       '/api/payments',
       paymentRouter(dependencies.auth.prisma, dependencies.webhook),
     );
-  if (dependencies.auth && dependencies.locations)
+  if (dependencies.auth)
     app.use(
       '/api/riders',
       riderRouter(dependencies.auth, dependencies.locations),

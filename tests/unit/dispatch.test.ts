@@ -8,6 +8,7 @@ it('limits dispatch settings and keeps the Redis namespace safe', () => {
     batch: 10,
     pollMs: 1000,
     attempts: 4,
+    radiusMetres: 5000,
   });
   for (const [key, value] of Object.entries({
     DISPATCH_PREFIX: '*:bad',
@@ -17,6 +18,7 @@ it('limits dispatch settings and keeps the Redis namespace safe', () => {
     DISPATCH_LEASE_MS: '0.5',
     DISPATCH_ATTEMPTS: '100',
     DISPATCH_BACKOFF_MS: 'NaN',
+    DISPATCH_RADIUS_METRES: '100001',
   })) {
     expect(() => parseDispatchEnv({ [key]: value })).toThrow(key);
   }

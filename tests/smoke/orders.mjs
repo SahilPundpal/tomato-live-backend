@@ -81,6 +81,7 @@ try {
   assert.ok(
     spec.paths['/api/orders']?.post &&
       spec.paths['/api/riders/{id}/location']?.post &&
+      spec.paths['/api/riders/{id}/offers']?.get &&
       spec.paths['/api/payments/webhook']?.post &&
       spec.paths['/api/orders/{id}']?.get &&
       spec.paths['/api/orders/{id}/status']?.post,
@@ -309,14 +310,14 @@ try {
     locations,
     env.REDIS_URL,
     dispatch,
-    [event.id],
+    [orderId],
   );
   try {
     const deadline = Date.now() + 10000;
     for (;;) {
       const job = await observer.getJob(jobId(event.id));
       if (
-        (await job?.getState()) === 'delayed' &&
+        (await job?.getState()) === 'completed' &&
         (await prisma.dispatchOutbox.count({
           where: { id: event.id, status: 'PROCESSED' },
         }))
@@ -324,13 +325,30 @@ try {
         break;
       assert.ok(
         Date.now() < deadline,
-        'Expected confirmed publication and deferred dispatch',
+        'Expected confirmed publication and a reserved offer',
       );
       await wait(50);
     }
-    assert.equal(await prisma.riderOffer.count({ where: { orderId } }), 0);
+    const pending = await prisma.riderOffer.findMany({
+      where: { orderId, status: 'PENDING' },
+    });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].riderId, rider.id);
+    const path = '/api/riders/' + rider.id + '/offers';
+    assert.deepEqual(
+      await (await call(path, 200, { token: rider.token })).json(),
+      { offers: [{ offer_id: pending[0].id, order_id: orderId }] },
+    );
+    await call(path, 404, { token: actors.riders[1].token });
+    assert.equal(
+      (await prisma.rider.findUniqueOrThrow({ where: { id: rider.id } }))
+        .reservedOfferCount,
+      1,
+    );
     assert.equal(await prisma.assignment.count({ where: { orderId } }), 0);
-    console.log('READY relayed and deferred without an offer or assignment');
+    console.log(
+      'READY relayed, one offer reserved and visible only to its rider',
+    );
   } finally {
     try {
       await stopDispatch();
@@ -342,13 +360,14 @@ try {
   const riderId = rider.id;
   // Offer acceptance is still a fixture. Payment and status updates use HTTP.
   await prisma.$transaction(async (tx) => {
-    const offer = await tx.riderOffer.create({
+    const pending = await tx.riderOffer.findFirstOrThrow({
+      where: { orderId, riderId, status: 'PENDING' },
+    });
+    const offer = await tx.riderOffer.update({
+      where: { id: pending.id },
       data: {
-        orderId,
-        riderId,
         status: 'ACCEPTED',
         respondedAt: new Date(),
-        expiresAt: new Date(Date.now() + 30000),
       },
     });
     await tx.assignment.create({
@@ -356,7 +375,10 @@ try {
     });
     await tx.rider.update({
       where: { id: riderId },
-      data: { activeOrderCount: { increment: 1 } },
+      data: {
+        activeOrderCount: { increment: 1 },
+        reservedOfferCount: { decrement: 1 },
+      },
     });
   });
   await transition(rider, 'PICKED_UP');

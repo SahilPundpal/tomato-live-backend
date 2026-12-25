@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and dispatch events. A BullMQ worker checks nearby riders for paid READY orders. Swagger UI documents the API. Refunds, rider offers, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and dispatch events. A BullMQ worker reserves capacity and creates expiring offers for paid READY orders. Swagger UI documents the API. Refunds, offer acceptance, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -109,7 +109,7 @@ npm run infra:test:down
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. Redis tests remove only their own keys and randomly prefixed queues. Dispatch tests restrict claims to their own event IDs. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. It waits for the compiled relay to publish and the worker to delay the job without writing an offer. To simulate subsequent acceptance it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. It waits for the compiled relay to publish and the worker to reserve a real offer, then checks the rider API and cross-rider denial. A test fixture converts the reservation into an accepted offer, assignment and active slot to exercise the remaining lifecycle. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
@@ -197,7 +197,7 @@ Every ten seconds each server attempts one cleanup batch of up to 256 expired he
 
 The internal `findNearestEligibleRiders` service accepts `center` (restaurant `lat` and `lng`), `radiusMetres`, `limit` and optional `excludedRiderIds`. It returns profile IDs, coordinates and distances nearest first, breaking ties by profile UUID. It requires an active rider profile and active RIDER account with `activeOrderCount + reservedOfferCount < capacity`. It uses batched Redis and PostgreSQL reads and expands the search when nearby riders cannot qualify.
 
-Search covers up to 100 km and 10,000 geographic candidates. Selection is advisory. A future dispatch transaction must recheck eligibility and reserve capacity atomically. The service creates no offers and exposes no public location listing.
+Search covers up to 100 km and 10,000 geographic candidates. Selection is advisory. Dispatch rechecks eligibility and reserves capacity transactionally. The service creates no offers and exposes no public location listing.
 
 With isolated services running, use `npx vitest run tests/unit/rider-presence.test.ts tests/infra/rider-availability.test.ts --maxWorkers=1` for the boundary, cleanup race and selection checks.
 
@@ -342,30 +342,84 @@ Run `npm run dev` locally or `npm run build` followed by `npm start` with the pr
 
 The restaurant gets a response after PostgreSQL commits READY, history and the `ORDER_READY` event together. It need not wait for Redis or rider searches. The relay publishes the event and order UUIDs to the `dispatch` queue. **PROCESSED means publication was confirmed.** It says nothing about whether a rider has been assigned.
 
-The worker checks the current paid READY order, event, assignment and pending offers. It looks for up to five eligible riders within 5 km of the restaurant. With or without candidates, eligible jobs return to the delayed queue for five minutes. This keeps unfinished work available for the future offer transaction. The worker creates no offers, reserves no capacity and changes no orders. Expect a backlog of delayed jobs while orders remain eligible.
+The worker selects nearby eligible riders using the restaurant as the origin. It rechecks the latest heartbeat and position before each reservation attempt. In PostgreSQL it locks the order first, then the candidate rider and associated account. It checks for an existing assignment or pending offer and reserves a slot only when `activeOrderCount + reservedOfferCount < capacity`. A single transaction increments the counter and inserts the offer. A partial unique index permits one PENDING offer per order and a database check guards total workload. The order stays READY.
+
+```mermaid
+sequenceDiagram
+    participant HTTP as Order API
+    participant DB as PostgreSQL
+    participant Relay
+    participant Queue as BullMQ
+    participant Worker
+    participant GEO as Redis GEO
+    HTTP->>DB: Commit READY, history and event
+    Relay->>DB: Claim due work and commit
+    Relay->>Queue: Publish by event UUID
+    Relay->>DB: Acknowledge publication
+    Queue->>Worker: Dispatch
+    Worker->>GEO: Search near restaurant and verify heartbeat
+    Worker->>DB: Lock, recheck, reserve and insert PENDING
+    Worker->>Queue: Delay expiry by offer UUID
+    Queue->>Worker: Expire
+    Worker->>DB: Lock, check clock, expire, release and enqueue redispatch
+    Relay->>Queue: Publish new event for next rider
+```
+
+### List my rider offers
+
+Call `GET /api/riders/:id/offers` with a rider Bearer JWT. Use the **rider profile UUID** returned by actor provisioning. No request body is required.
+
+```sh
+curl -H "Authorization: Bearer $RIDER_TOKEN" "http://localhost:3000/api/riders/$RIDER_ID/offers"
+```
+
+```json
+{
+  "offers": [
+    {
+      "offer_id": "0fd8a970-2c53-4225-960e-1d296c97fb30",
+      "order_id": "14103a95-7082-4b37-8613-f4b15cb24dab"
+    }
+  ]
+}
+```
+
+An empty list returns HTTP 200 with `{"offers":[]}`. Only PENDING offers with a future database deadline appear, ordered by expiration then offer UUID. Cached responses are disabled. Invalid UUIDs return 400, missing or invalid credentials or inactive users return 401, non-rider roles return 403 and inaccessible or inactive rider profiles return 404.
+
+### Timeout and reassignment
+
+Each offer lasts exactly 30 seconds from its PostgreSQL creation timestamp. The API hides it at the deadline even if a worker is late. A delayed job locks the order, original offer and rider, checks database time, marks the offer EXPIRED and releases one slot. The same transaction creates a fresh outbox event if the order still qualifies. The history remains available.
+
+The worker tries up to ten candidates per delivery, nearest first among those who have yet to receive an offer. Once all available alternatives have been tried, it rotates to the least recently offered rider. A sole eligible rider can receive another offer after expiry. History and geographic search are each bounded at 10,000 records. Without a candidate the worker checks again after 2, 4, 8, 16 and then 30 seconds per attempt. New location pings make riders eligible on a subsequent search.
+
+There is no acceptance operation or final assignment yet. An unanswered READY order can keep rotating and accumulating history. The deadline is precise, while actual release and replacement depend on worker availability and polling latency.
 
 ### Optional dispatch settings
 
-| Variable               | Default  | Allowed values                                       |
-| ---------------------- | -------- | ---------------------------------------------------- |
-| `DISPATCH_PREFIX`      | `tomato` | 1–80 letters (ASCII), digits, underscores or hyphens |
-| `DISPATCH_CONCURRENCY` | 4        | 1–16 active jobs per process                         |
-| `DISPATCH_BATCH`       | 10       | 1–50 events per poll                                 |
-| `DISPATCH_POLL_MS`     | 1000     | 100–60000 ms between batches                         |
-| `DISPATCH_LEASE_MS`    | 30000    | 5000–300000 ms                                       |
-| `DISPATCH_ATTEMPTS`    | 4        | 1–10 attempts including the first                    |
-| `DISPATCH_BACKOFF_MS`  | 1000     | 100–60000 ms initial worker retry delay              |
+| Variable                 | Default  | Allowed values                                       |
+| ------------------------ | -------- | ---------------------------------------------------- |
+| `DISPATCH_PREFIX`        | `tomato` | 1–80 letters (ASCII), digits, underscores or hyphens |
+| `DISPATCH_CONCURRENCY`   | 4        | 1–16 active jobs per process                         |
+| `DISPATCH_BATCH`         | 10       | 1–50 events per poll                                 |
+| `DISPATCH_POLL_MS`       | 1000     | 100–60000 ms between batches                         |
+| `DISPATCH_LEASE_MS`      | 30000    | 5000–300000 ms                                       |
+| `DISPATCH_ATTEMPTS`      | 4        | 1–10 attempts including the first                    |
+| `DISPATCH_BACKOFF_MS`    | 1000     | 100–60000 ms initial worker retry delay              |
+| `DISPATCH_RADIUS_METRES` | 5000     | 1–100000 metres from the restaurant                  |
 
 ### Recover dispatch work
 
 Publication is at least once. During an outage, pending events wait for Redis or retry with exponential backoff capped at five minutes. A crashed relay leaves a lease that another poll can reclaim. Repeated publication uses the same job ID. The worker rechecks PostgreSQL even for duplicates. Failed processing attempts back off exponentially. BullMQ can recover stalled jobs after a worker crash. Retention is limited to 500 completed and 1,000 failed jobs.
 
-After Redis data loss or exhausted worker retries, fix the cause first. Check for eligible **published** events in PostgreSQL. This query also returns healthy delayed jobs. Review in batches, advancing by event ID for larger results.
+Every two seconds, each runtime checks a bounded page of expired offers and a page of READY orders. The expiry sweep works even when Redis is unavailable. The READY sweep restores missing jobs, retries retained terminal jobs with a 30-second cooldown and repairs missing intent. Each sweep advances through the page range before wrapping. A failed timer or a crash between commit and scheduling cannot permanently strand the reservation while recovery is running.
+
+For manual investigation after Redis loss or exhausted worker retries, check the latest **published** event per eligible order. This query can also return healthy delayed jobs. Advance by event ID for larger results.
 
 ```sql
 SELECT e.id AS event_id, o.id AS order_id
 FROM dispatch_outbox e JOIN orders o ON o.id = e.order_id
 WHERE e.event_type = 'ORDER_READY' AND e.status = 'PROCESSED'
+  AND e.id = (SELECT id FROM dispatch_outbox WHERE order_id=o.id AND event_type='ORDER_READY' ORDER BY created_at DESC, id DESC LIMIT 1)
   AND o.status = 'READY' AND o.payment_status = 'PAID'
   AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.order_id = o.id)
   AND NOT EXISTS (SELECT 1 FROM rider_offers f WHERE f.order_id = o.id AND f.status = 'PENDING')
@@ -374,7 +428,13 @@ ORDER BY e.id LIMIT 100;
 
 After building, run `npm run dispatch:recover -- <event-uuid>` with the same settings as the server. Replace the placeholder with one event ID. The command reads the environment and loads missing settings from a local `.env` if present. It checks eligibility again, republishes a missing job under its original ID or retries a retained failed or completed job with a fresh attempt budget. It leaves active, waiting and delayed jobs alone. Concurrent recovery can race a state change. Recheck after an error. Leave PENDING and expired PROCESSING records to the relay.
 
-Run `npx vitest run tests/unit/dispatch.test.ts tests/infra/dispatch.test.ts --maxWorkers=1` against the test services for the focused checks. See [Dispatch delivery and recovery](ARCHITECTURE.md#dispatch-delivery-and-recovery) for the failure windows.
+Run `npx vitest run tests/unit/dispatch.test.ts tests/infra/dispatch.test.ts tests/infra/offers.test.ts --maxWorkers=1` against the test services for the focused checks. See [Dispatch delivery and recovery](ARCHITECTURE.md#dispatch-delivery-and-recovery) for the failure windows. The real delayed-job test waits for a full 30-second deadline.
+
+### Local dispatch timing
+
+One isolated PostgreSQL, Redis and BullMQ run measured 1,096 ms from the READY transaction returning to observing the first offer with the default one-second poll. The test checked for visibility every 10 ms. Eight concurrent calls to the processor for one order finished in 626 ms with one reservation. Four different orders competing for the same rider took 233 ms at capacity one and 140 ms at capacity two, creating exactly one and two reservations respectively.
+
+In a separate real 30-second delayed-job test with two workers, duplicate dispatch and a 100 ms relay poll, the second rider's offer was created 340 ms after the first deadline by PostgreSQL timestamps. These are individual local observations. They do not estimate production throughput or percentiles.
 
 ## Mock payments
 
@@ -584,7 +644,7 @@ src/
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
   modules/auth/              Routes, controllers, validation and persistence
-  modules/dispatch/          Settings, outbox relay, queue, processor and lifecycle
+  modules/dispatch/          Relay, workers, reservation, expiry and reconciliation
   modules/evaluation/        Simulator account generation and nearby pickup points
   modules/orders/            Placement, money, access checks and serialization
   modules/payments/          Raw webhook, signature checks and payment transaction
@@ -650,3 +710,4 @@ tsconfig.build.json          Application-only build
 - Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. This stage covered ingestion.
 - Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. That stage left dispatch and reservations for later.
 - Codex wrote failing dispatch tests before adding the BullMQ queue, PostgreSQL relay, worker and operator replay command. It extended the compiled smoke test and documented recovery. Tests exercise local services and injected failures. No production load test or real offer creation was performed.
+- Codex wrote failing checks for the offers API and dispatch settings, implemented transactional reservations, expiry and reassignment, and added real queue, contention, rollback and recovery tests. The compiled smoke test uses a fixture only for the acceptance and assignment step. The 300-order simulator was not run.

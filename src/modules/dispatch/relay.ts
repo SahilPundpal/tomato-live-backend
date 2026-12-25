@@ -15,17 +15,19 @@ function owns(claim: Claim) {
     AND lease_expires_at > clock_timestamp()`;
 }
 
+// Isolated runtimes (including smoke tests) may limit all background work to owned orders.
+export function orderScope(orderIds?: string[], column = Prisma.sql`order_id`) {
+  if (!orderIds) return Prisma.empty;
+  if (!orderIds.length) return Prisma.sql`AND FALSE`;
+  return Prisma.sql`AND ${column} IN (${Prisma.join(orderIds.map((id) => Prisma.sql`${id}::uuid`))})`;
+}
+
 export function createOutbox(
   prisma: PrismaClient,
   config: DispatchConfig,
-  eventIds?: string[],
+  orderIds?: string[],
 ) {
-  const scope =
-    eventIds === undefined
-      ? Prisma.empty
-      : eventIds.length
-        ? Prisma.sql`AND id IN (${Prisma.join(eventIds.map((id) => Prisma.sql`${id}::uuid`))})`
-        : Prisma.sql`AND FALSE`;
+  const scope = orderScope(orderIds);
   return {
     // One implicit PostgreSQL transaction. The incremented attempt fences previous owners.
     claim: () => prisma.$queryRaw<Claim[]>`

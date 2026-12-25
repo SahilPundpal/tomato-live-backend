@@ -45,6 +45,38 @@ it('validates the default OpenAPI document and protects me and all order operati
       },
     },
     paths: {
+      '/api/riders/{id}/offers': {
+        get: {
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              name: 'id',
+              in: 'path',
+              required: true,
+              schema: { format: 'uuid' },
+            },
+          ],
+          responses: {
+            200: {
+              content: {
+                'application/json': {
+                  schema: {
+                    properties: {
+                      offers: {
+                        type: 'array',
+                        items: {
+                          required: ['offer_id', 'order_id'],
+                          additionalProperties: false,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       '/api/riders/{id}/location': {
         post: {
           security: [{ bearerAuth: [] }],
@@ -178,6 +210,7 @@ it('validates the default OpenAPI document and protects me and all order operati
     '/api/orders/{id}/status',
     '/api/payments/webhook',
     '/api/riders/{id}/location',
+    '/api/riders/{id}/offers',
     '/health',
     '/ready',
   ]);

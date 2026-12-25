@@ -20,6 +20,7 @@ const settings = z.object({
   DISPATCH_LEASE_MS: integer(30000, 5000, 300000),
   DISPATCH_ATTEMPTS: integer(4, 1, 10),
   DISPATCH_BACKOFF_MS: integer(1000, 100, 60000),
+  DISPATCH_RADIUS_METRES: integer(5000, 1, 100000),
 });
 
 export function parseDispatchEnv(input: NodeJS.ProcessEnv) {
@@ -38,6 +39,7 @@ export function parseDispatchEnv(input: NodeJS.ProcessEnv) {
     leaseMs: env.DISPATCH_LEASE_MS,
     attempts: env.DISPATCH_ATTEMPTS,
     backoffMs: env.DISPATCH_BACKOFF_MS,
+    radiusMetres: env.DISPATCH_RADIUS_METRES,
   };
 }
 export type DispatchConfig = ReturnType<typeof parseDispatchEnv>;

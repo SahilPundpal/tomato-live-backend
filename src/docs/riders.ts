@@ -1,6 +1,13 @@
 import type { OpenAPIV3 as API } from 'openapi-types';
 import { maxLatitude } from '../modules/riders/rider.schemas.js';
-import { id, inputErrors, object, requestBody, response } from './schemas.js';
+import {
+  id,
+  inputErrors,
+  object,
+  requestBody,
+  response,
+  serverError,
+} from './schemas.js';
 
 const point = {
   lat: {
@@ -13,6 +20,9 @@ const point = {
 } satisfies Record<string, API.SchemaObject>;
 
 export const riderSchemas = {
+  RiderOffers: object({
+    offers: { type: 'array', items: object({ offer_id: id, order_id: id }) },
+  }),
   RiderPing: object(point),
   RiderLocation: object({
     rider_id: id,
@@ -25,6 +35,43 @@ export const riderSchemas = {
   }),
 };
 export const riderPaths: API.PathsObject = {
+  '/api/riders/{id}/offers': {
+    get: {
+      tags: ['Riders'],
+      summary: 'List your pending rider offers',
+      description:
+        'Only the active rider who owns this profile can read these offers. Offers disappear at their 30-second PostgreSQL deadline. Results are ordered by deadline and offer UUID.',
+      security: [{ bearerAuth: [] }],
+      parameters: [
+        {
+          name: 'id',
+          in: 'path',
+          required: true,
+          schema: id,
+          description: 'Own rider profile UUID from riders[].id.',
+        },
+      ],
+      responses: {
+        200: response('Current offers, or an empty array.', 'RiderOffers', {
+          offers: [
+            {
+              offer_id: id.example,
+              order_id: '14103a95-7082-4b37-8613-f4b15cb24dab',
+            },
+          ],
+        }),
+        400: response('VALIDATION_ERROR for an invalid rider UUID.'),
+        401: response(
+          'UNAUTHORIZED for invalid credentials or an inactive account.',
+        ),
+        403: response('FORBIDDEN for non-rider roles.'),
+        404: response(
+          'RIDER_NOT_FOUND for a missing, inactive or inaccessible profile.',
+        ),
+        500: serverError,
+      },
+    },
+  },
   '/api/riders/{id}/location': {
     post: {
       tags: ['Riders'],

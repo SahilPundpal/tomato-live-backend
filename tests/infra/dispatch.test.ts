@@ -45,7 +45,7 @@ let config: ReturnType<typeof settings>;
 let queue: ReturnType<typeof createDispatchQueue>;
 const workers: ReturnType<typeof createDispatchWorker>[] = [];
 function worker(run = processJob) {
-  const w = createDispatchWorker(url, config, run);
+  const w = createDispatchWorker(url, config, run, queue);
   workers.push(w);
   return w;
 }
@@ -75,7 +75,7 @@ async function ready() {
     where: { orderId: s.id },
   });
   const data = { eventId: row.id, orderId: s.id };
-  const outbox = createOutbox(prisma, config, [row.id]);
+  const outbox = createOutbox(prisma, config, [s.id]);
   const read = () =>
     prisma.dispatchOutbox.findUniqueOrThrow({ where: { id: row.id } });
   const update = (data: { availableAt?: Date; leaseExpiresAt?: Date }) =>
@@ -160,14 +160,14 @@ it('does not relay a rolled back READY write even after the event was inserted',
     status: 'ACCEPTED',
     outboxEvents: [],
   });
-  await relayBatch(createOutbox(prisma, config, [eventId]), queue.publish);
+  await relayBatch(createOutbox(prisma, config, [s.id]), queue.publish);
   expect(await queue.count()).toBe(0);
 });
 it('skips a locked row, limits the batch and fences old owners after reclaim', async () => {
   const a = await ready(),
     b = await ready();
   const ids = [a.data.eventId, b.data.eventId];
-  const first = createOutbox(prisma, { ...config, batch: 1 }, ids);
+  const first = createOutbox(prisma, { ...config, batch: 1 }, [a.s.id, b.s.id]);
   await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM dispatch_outbox WHERE id=${ids[0]}::uuid FOR UPDATE`;
     expect(await first.claim()).toMatchObject([{ id: ids[1] }]);
@@ -278,23 +278,23 @@ it('checks event identity, payment, pending offers and assignments on every deli
   await s.assign();
   expect(await processJob(data)).toEqual(skip);
 });
-it('uses live eligibility near the restaurant and parks unfinished work even with a candidate', async () => {
+it('uses live eligibility near the restaurant and schedules expiry for a real reservation', async () => {
   const { s, data, job, outbox } = await ready();
-  expect(await processJob(data)).toEqual({ kind: 'defer', candidates: [] });
+  expect(await processJob(data)).toEqual({ kind: 'defer' });
   await locations.updateRiderLocation(s.riderId, { lat: 19, lng: 73 });
-  expect(await processJob(data)).toMatchObject({
-    kind: 'defer',
-    candidates: [{ riderId: s.riderId }],
-  });
   worker();
   await relayBatch(outbox, queue.publish);
   await vi.waitFor(
-    async () => expect(await (await job())?.getState()).toBe('delayed'),
+    async () => expect(await (await job())?.getState()).toBe('completed'),
     wait,
   );
   expect(await s.read()).toMatchObject({ status: 'READY', assignment: null });
-  expect(await prisma.riderOffer.count({ where: { orderId: s.id } })).toBe(0);
-  expect((await job())?.attemptsMade).toBe(0);
+  const offers = await prisma.riderOffer.findMany({ where: { orderId: s.id } });
+  expect(offers).toMatchObject([{ riderId: s.riderId, status: 'PENDING' }]);
+  expect(
+    await (await queue.getJob('expire-' + offers[0]!.id))?.getState(),
+  ).toBe('delayed');
+  expect((await job())?.attemptsMade).toBe(1);
 }, 10000);
 it('rejects malformed payloads without retrying', async () => {
   worker();
