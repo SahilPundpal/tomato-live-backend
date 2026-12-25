@@ -8,6 +8,7 @@ import { createDatabase } from '../../dist/config/database.js';
 import { parseEnv } from '../../dist/config/env.js';
 import { createRedis } from '../../dist/config/redis.js';
 import { createLocationStore } from '../../dist/modules/riders/rider.location.js';
+import { findNearestEligibleRiders } from '../../dist/modules/riders/rider.selection.js';
 import { verifyToken } from '../../dist/utils/jwt.js';
 
 // Exercise the built application on an ephemeral loopback port with the same
@@ -127,6 +128,32 @@ try {
   assert.ok(Math.abs(stored.lat - moved.lat) < 0.000005);
   assert.ok(Math.abs(stored.lng - moved.lng) < 0.000005);
   assert.equal(stored.lastSeenAt, Date.parse(secondPing.last_seen_at));
+  const candidates = () =>
+    findNearestEligibleRiders(prisma, locations, {
+      center: near,
+      radiusMetres: 1000,
+      limit: 1,
+    });
+  assert.deepEqual(
+    (await candidates()).map((r) => r.riderId),
+    [rider.id],
+  );
+  await redis.client.zadd(
+    locations.keys.lastSeen,
+    stored.lastSeenAt - 60000,
+    rider.id,
+  );
+  assert.deepEqual(await candidates(), []);
+  assert.equal(await locations.cleanupStaleLocations(), 1);
+  assert.equal(await locations.getRiderLocation(rider.id), null);
+  await call(locationPath, 200, { token: rider.token, body: moved });
+  assert.deepEqual(
+    (await candidates()).map((r) => r.riderId),
+    [rider.id],
+  );
+  console.log(
+    'Rider selection, offline exclusion, cleanup and return verified',
+  );
   console.log('Rider movement, ownership and heartbeat verified');
   const options = {
     token: owner.token,

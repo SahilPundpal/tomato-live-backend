@@ -28,7 +28,7 @@ flowchart LR
     Pool --> DB[(PostgreSQL)]
 ```
 
-The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. Shutdown drains HTTP, disconnects Prisma and ends the pool once in a `finally` block. Redis closes in parallel. A ten-second shutdown deadline bounds cleanup.
+The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. Shutdown drains HTTP, disconnects Prisma and ends the pool once in a `finally` block. Redis closes after any in-flight location cleanup, in parallel with database shutdown. A ten-second shutdown deadline bounds cleanup.
 
 A one-second limit on every query would also affect future transactions. Only the readiness query retains that client limit. Each readiness probe has a 2.5-second overall deadline, including pool wait. A probe deadline bounds the HTTP response and does not cancel underlying work. Pool acquisition allows three seconds and PostgreSQL statements have a ten-second limit. Prisma interactive transactions have a three-second maximum wait and a ten-second timeout. Tune these limits and the aggregate pool size against deployment connection budgets and measured latency before scaling.
 
@@ -199,7 +199,28 @@ The last ping processed by Redis wins across application instances. Multiple upd
 
 A disconnected client, recognized connection failure or one-second command timeout produces a generic 503. The client reconnects in the background. Offline queuing and automatic resending of unacknowledged commands are disabled to avoid replaying an old position on recovery. A timeout can mean the reply was lost after a successful write. Riders should send their current position on the next interval. Unexpected errors such as a wrong Redis key type return a generic 500. Liveness remains independent of Redis, and readiness probes the shared client.
 
-GEO membership alone says nothing about freshness, capacity or eligibility. A rider silent for 60 seconds can still appear in these results. Offline exclusion, stale member cleanup and eligibility checks remain planned. No dispatcher consumes these candidates yet.
+### Online status
+
+The raw location methods return stored positions. Use `isRiderOnline` for a single presence check and `findNearestEligibleRiders` for selection. No public read endpoint exposes these results.
+
+The store reads GEOPOS, ZMSCORE and TIME in one pipelined Redis transaction for the requested profile IDs. This provides an atomic snapshot of both indexes and the Redis clock. Milliseconds are computed using the same conversion as ingestion. A position must decode to valid coordinates and its heartbeat must be a nonnegative integer millisecond timestamp with `0 <= now - lastSeenAt < 60_000`. Missing entries, future scores and malformed heartbeats fail the check. At 59,999 ms the rider is online. At 60,000 ms the rider is offline even if cleanup has never run. A new ping can restore presence at the same coordinates.
+
+### Bounded cleanup
+
+Every ten seconds the server runs at most one batch of 256 members. The Lua script checks both key types, reads Redis TIME and takes the oldest scores up to and including the cutoff using ZRANGEBYSCORE with LIMIT. It rechecks each score with ZSCORE before removing that UUID from both indexes. Redis executes the whole script without another client interleaving writes. A refresh that runs first moves the score outside the expired range. A refresh that runs second recreates both entries. Several processes may safely run cleanup against the same keys.
+
+The timer starts only in the server entry point. It skips ticks while a batch is running, logs a fixed warning on failure and retries on the next tick. Shutdown cancels the timer and drains the current batch before closing Redis. Heavy expiry bursts can leave a backlog. A GEO member with no heartbeat cannot be discovered by a heartbeat range query. Neither case can make an offline rider eligible.
+
+### Advisory selection
+
+1. Validate the restaurant point, radius in metres, requested limit and optional excluded profile UUIDs. Request at least 32 nearest geographic candidates, or one more than the requested limit if larger, subject to the 10,000-candidate bound.
+2. Remove exclusions, order by distance then profile UUID and check the batch against the Redis presence snapshot. Skip moved riders whose coordinates no longer match their search result. This avoids assigning a distance to a different position.
+3. Use a Prisma `findMany` query for previously unchecked, online IDs. Require an active profile and an active user with role RIDER. Keep profiles with `activeOrderCount + reservedOfferCount < capacity`. Sets used to remember these checks are local to this search only. Filter the ranked list by ID so database row order cannot affect the result.
+4. After a database lookup, check the eligible batch against Redis again. A rider may have moved, disappeared or expired during the lookup. If too few qualify or a distance tie at the cutoff may extend beyond the current result, double GEOSEARCH COUNT and retry. Stop when the radius is exhausted, the result is decided or COUNT reaches 10,000. Return the requested number of nearest matches or fewer if necessary.
+
+These are batched reads. Redis operations do not scale one network round trip per rider, and stale or excluded batches need no profile query. The 40-rider integration case with 39 full profiles required two profile lookups for batches of 32 and 8. Expansion rereads the geographic prefix, and a dense area can have eligible riders or additional ties beyond the hard cap. Redis failures abort selection. There is no fallback to cached availability.
+
+Presence and workload can change again after the last check. No transaction spans Redis and PostgreSQL. A future dispatch operation must recheck freshness, ownership, activity and capacity and atomically reserve a slot in its database transaction. This service only reads state and creates no offers or assignments.
 
 ## API documentation
 

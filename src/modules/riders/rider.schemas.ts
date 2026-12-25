@@ -8,8 +8,9 @@ export const coordinates = z.strictObject({
 export type Coordinates = z.infer<typeof coordinates>;
 export const riderId = z.uuid().transform((id) => id.toLowerCase());
 
+export const maxGeoCandidates = 10_000;
 export const nearbyQuery = z.strictObject({
   center: coordinates,
   radiusMetres: z.number().positive().max(100_000),
-  limit: z.int().min(1).max(10_000),
+  limit: z.int().min(1).max(maxGeoCandidates),
 });

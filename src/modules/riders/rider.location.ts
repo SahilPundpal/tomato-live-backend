@@ -1,8 +1,10 @@
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import { ApiError } from '../../utils/apiError.js';
+import { offlineAfterMs, onlineLocations } from './rider.presence.js';
 import {
   coordinates,
+  maxGeoCandidates,
   nearbyQuery,
   riderId,
   type Coordinates,
@@ -10,7 +12,7 @@ import {
 
 // Redis scripts isolate operations but cannot roll back a runtime error.
 // Validate arguments in the store and check both key types before either mutation.
-const update = `
+const prepareWrite = `
 local geo = redis.call('TYPE', KEYS[1]).ok
 local seen = redis.call('TYPE', KEYS[2]).ok
 if (geo ~= 'none' and geo ~= 'zset') or (seen ~= 'none' and seen ~= 'zset') then
@@ -18,9 +20,27 @@ if (geo ~= 'none' and geo ~= 'zset') or (seen ~= 'none' and seen ~= 'zset') then
 end
 local now = redis.call('TIME')
 local ms = now[1] * 1000 + math.floor(now[2] / 1000)
+`;
+
+const update = `${prepareWrite}
 redis.call('GEOADD', KEYS[1], ARGV[1], ARGV[2], ARGV[3])
 redis.call('ZADD', KEYS[2], ms, ARGV[3])
 return ms
+`;
+
+const cleanupLimit = z.int().min(1).max(256);
+const cleanup = `${prepareWrite}
+local cutoff = ms - ${offlineAfterMs}
+local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff, 'LIMIT', 0, ARGV[1])
+local removed = 0
+for _, id in ipairs(expired) do
+  local score = redis.call('ZSCORE', KEYS[2], id)
+  if score and tonumber(score) <= cutoff then
+    redis.call('ZREM', KEYS[1], id)
+    removed = removed + redis.call('ZREM', KEYS[2], id)
+  end
+end
+return removed
 `;
 
 // A single snapshot prevents a concurrent ping from changing half the result.
@@ -76,8 +96,43 @@ export function createLocationStore(client: Redis, namespace = 'tomato') {
       throw error;
     }
   }
+  // One atomic, pipelined snapshot, with Redis TIME sampled after the data reads.
+  async function getOnlineLocations(ids: string[]) {
+    const members = z.array(riderId).max(maxGeoCandidates).parse(ids);
+    if (!members.length)
+      return new Map<
+        string,
+        { lat: number; lng: number; lastSeenAt: number }
+      >();
+    const replies = await command(async () => {
+      const results = await client
+        .multi()
+        .geopos(keys.geo, members)
+        .zmscore(keys.lastSeen, members)
+        .time()
+        .exec();
+      if (!results) throw new ApiError('LOCATION_SERVICE_UNAVAILABLE');
+      return results.map(([error, result]) => {
+        if (error) throw error;
+        return result;
+      });
+    });
+    return onlineLocations(members, replies);
+  }
+
   return {
     keys,
+    getOnlineLocations,
+    async isRiderOnline(id: string) {
+      return (await getOnlineLocations([id])).size === 1;
+    },
+    async cleanupStaleLocations(limit = 256) {
+      const batch = cleanupLimit.parse(limit);
+      const removed = await command(() =>
+        client.eval(cleanup, 2, keys.geo, keys.lastSeen, batch),
+      );
+      return z.int().min(0).max(batch).parse(removed);
+    },
     async updateRiderLocation(id: string, point: Coordinates) {
       const member = riderId.parse(id);
       const { lat, lng } = coordinates.parse(point);

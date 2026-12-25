@@ -189,7 +189,17 @@ HTTP 200 echoes the submitted coordinates and returns the server heartbeat.
 - Redis GEO retains one latest position per profile in `tomato:{riders}:geo`. The accompanying `tomato:{riders}:last_seen` sorted set stores Redis time in milliseconds. Sending the same point refreshes the heartbeat. The last ping ingested wins, including delayed packets.
 - Location service outages return 503. Send a current point when service resumes. The server performs a database-backed authentication lookup on each ping and writes location data only to Redis.
 
-**M3 is partially implemented.** Internal nearby search returns geographic candidates. The 60-second silence rule, stale cleanup and dispatch eligibility checks remain pending. The API exposes no rider location listing.
+### Online status and nearby riders
+
+A rider is online only with a valid position and a heartbeat aged **0 through 59,999 ms** according to Redis TIME. At exactly 60,000 ms the rider is offline, even if both sorted sets still contain the profile. A valid ping restores online status immediately, including a ping at the same coordinates. Redis failures stop selection.
+
+Every ten seconds each server attempts one cleanup batch of up to 256 expired heartbeats. One Lua script finds the oldest expired scores, rechecks them and removes both index entries together. A ping processed first protects the fresh position. A ping processed later recreates both entries.
+
+The internal `findNearestEligibleRiders` service accepts `center` (restaurant `lat` and `lng`), `radiusMetres`, `limit` and optional `excludedRiderIds`. It returns profile IDs, coordinates and distances nearest first, breaking ties by profile UUID. It requires an active rider profile and active RIDER account with `activeOrderCount + reservedOfferCount < capacity`. It uses batched Redis and PostgreSQL reads and expands the search when nearby riders cannot qualify.
+
+Search covers up to 100 km and 10,000 geographic candidates. Selection is advisory. A future dispatch transaction must recheck eligibility and reserve capacity atomically. The service creates no offers and exposes no public location listing.
+
+With isolated services running, use `npx vitest run tests/unit/rider-presence.test.ts tests/infra/rider-availability.test.ts --maxWorkers=1` for the boundary, cleanup race and selection checks.
 
 ### Local location benchmark
 
@@ -536,7 +546,7 @@ src/
   modules/evaluation/        Simulator account generation and nearby pickup points
   modules/orders/            Placement, money, access checks and serialization
   modules/payments/          Raw webhook, signature checks and payment transaction
-  modules/riders/            Rider pings, Redis heartbeats and nearby search
+  modules/riders/            Location pings, online checks, cleanup and nearest eligible riders
   docs/                      OpenAPI paths, schemas and example payloads
   types/express.d.ts         Typed request identity
   utils/                     Password, JWT and public error utilities
@@ -560,6 +570,8 @@ tests/
   smoke/locations.mjs        Compiled rider benchmark against isolated services
   infra/rider-location.test.ts Authorization, geographic queries and failure recovery
   infra/rider-location-concurrency.test.ts Shared Redis and concurrent updates
+  infra/rider-availability.test.ts Redis races and PostgreSQL eligibility
+  unit/rider-presence.test.ts Heartbeat boundaries and scheduler lifecycle
   infra/auth.fixtures.ts     Isolated test identities and cleanup
   infra/register.test.ts     Registration and duplicate races
   infra/login.test.ts        Login and current profile
@@ -593,4 +605,5 @@ tsconfig.build.json          Application-only build
 - Codex wrote the status tests and implementation, added payment and assignment checks, transactional history, READY events and capacity release, extended Swagger and the smoke test, and verified rollback and competing requests against isolated PostgreSQL.
 - Codex wrote failing webhook and OpenAPI tests, implemented signed mock payments, extracted shared numeric and locking helpers, and updated the compiled lifecycle test and documentation. The integration tests exercise PostgreSQL with synthetic provider events. No external payment service was involved.
 - Codex reviewed order and payment behavior, limited infrastructure file concurrency, batched fixture cleanup, and added PostgreSQL tests for overlapping notifications, cancellation, acceptance, independent pools, restart and recovery. The test harness controls lock order while PostgreSQL performs all row locks and writes.
-- Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. Offline exclusion and dispatch remain pending.
+- Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. This stage covered ingestion.
+- Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. Dispatch and reservations remain future work.
