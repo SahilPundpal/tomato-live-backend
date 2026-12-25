@@ -2,7 +2,7 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. Refunds, rider assignment APIs, dispatch workers, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. A background relay and worker deliver READY events and select candidates. Refunds, rider assignment APIs, live tracking and AI integrations are future work.
 
 ```mermaid
 flowchart LR
@@ -26,13 +26,21 @@ flowchart LR
     Prisma[Prisma Client] --> Adapter[PrismaPg]
     Adapter --> Pool
     Pool --> DB[(PostgreSQL)]
+    DB -->|Committed READY event| Relay[Outbox relay]
+    Relay -->|Publish| Queue[BullMQ in Redis]
+    Queue --> Worker[Dispatch worker]
+    Worker -->|Recheck event and order| Prisma
+    Worker --> Selection[Nearest eligible riders]
+    Selection --> Redis
+    Selection --> Prisma
+    Worker -->|Defer unfinished work| Queue
 ```
 
-The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. Shutdown drains HTTP, disconnects Prisma and ends the pool once in a `finally` block. Redis closes after any in-flight location cleanup, in parallel with database shutdown. A ten-second shutdown deadline bounds cleanup.
+The server validates configuration before listening. Importing the Express app opens no sockets. Each server process owns one database module with a pool of up to ten connections. Prisma uses that pool through `PrismaPg` with `disposeExternalPool: false`. Connections open on demand. The server entry point owns one relay and worker per process. Development watch restarts the process. No worker is registered by route imports. Shutdown stops polling, cleanup, HTTP intake and new worker jobs. It waits for outstanding operations and closes the dedicated BullMQ connections before closing the shared Redis client and Prisma pool. A 30-second deadline bounds the drain. A forced exit relies on lease and stalled-job recovery.
 
 A one-second limit on every query would also affect future transactions. Only the readiness query retains that client limit. Each readiness probe has a 2.5-second overall deadline, including pool wait. A probe deadline bounds the HTTP response and does not cancel underlying work. Pool acquisition allows three seconds and PostgreSQL statements have a ten-second limit. Prisma interactive transactions have a three-second maximum wait and a ten-second timeout. Tune these limits and the aggregate pool size against deployment connection budgets and measured latency before scaling.
 
-PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis stores latest rider positions and heartbeats. Future queue clients will use separate connections as needed. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
+PostgreSQL holds durable identities, orders, financial events and dispatch decisions. Redis stores latest rider positions and heartbeats. BullMQ uses a dedicated producer connection with a two-second command timeout and offline queuing disabled. The worker owns its normal and blocking connections with unlimited connection retries. The HTTP readiness probe still tests PostgreSQL and the shared Redis client. It does not measure dispatch backlog. PostgreSQL remains authoritative for accepting assignments. A nearby rider in Redis may already be at capacity.
 
 ## Authentication and authorization
 
@@ -281,7 +289,7 @@ The application must normalize and validate email, enforce role and profile comp
 
 ### Important indexes
 
-- Orders support customer timelines and restaurant queues filtered by status. A partial index on ready time and ID narrows dispatch candidates to READY orders. Future selection must exclude already assigned orders.
+- Orders support customer timelines and restaurant queues filtered by status. A partial index on ready time and ID narrows dispatch candidates to READY orders. Dispatch excludes assigned orders.
 - Offers support order history, rider inboxes by status and expiry, and a partial expiry scan for pending attempts. Expiration requires a status update. No index predicate depends on the current clock.
 - Assignments use rider and completion time for active lookups. Unique order and offer indexes prevent duplicate confirmations.
 - Order items, payment events and history support order lookups. History and payment indexes include creation time. Support logs index delay reason and time.
@@ -324,16 +332,26 @@ Pickup requires an open assignment and leaves workload unchanged. Delivery compa
 
 The compiled lifecycle test pays through the signed webhook. Isolated status tests can still seed payment states. Dispatch has no public assignment operation yet, so tests create an accepted offer, open assignment and initial workload increment through fixtures.
 
-## Planned dispatch work
+## Dispatch delivery and recovery
 
-### Outbox and dispatch recovery
+### Publication
 
-1. Start from committed READY outbox events produced by the status service.
-2. Claim due pending rows or expired processing leases in a short transaction using row locks and `SKIP LOCKED`. Increment attempts and set a lease expiry. Commit before calling the queue.
-3. Use the event UUID as the stable job identity across retries. Each legitimate redispatch creates a new event UUID for the same order. A worker must recheck durable state because a crash after publishing can deliver a job twice.
-4. Complete the claim conditionally on its attempt and lease so a stale worker cannot overwrite a newer claim. Clear the lease, set the processing timestamp on success, or schedule a retry with backoff. Store only a short sanitized error code or summary. Mark exhausted retries FAILED for review.
+1. The HTTP transaction commits an order, history and event together. The restaurant can finish its request even when Redis is unavailable or candidate lookup is slow. A relay that starts later finds the durable event.
+2. Once the producer connects, each process runs one poll at a time. A single PostgreSQL statement selects due PENDING rows and expired PROCESSING rows in due-time and UUID order using `FOR UPDATE SKIP LOCKED`. It sets PROCESSING, increments attempts and returns the new expiry and attempt. PostgreSQL supplies the clock. This statement commits before any Redis call. Other instances can take different rows.
+3. The relay publishes the bounded batch concurrently and waits for every result before the next poll. Each job carries only `{ eventId, orderId }` and uses `dispatch-<event UUID>` as its BullMQ ID. A later, distinct event for the same order would have a different ID.
+4. Only a confirmed queue write allows PROCESSED. Both acknowledgement and retry require the matching event, PROCESSING status, attempt and exact unexpired lease. A failed publication returns the row to PENDING with a fixed error and a one-second exponential delay capped at five minutes. Publication retries continue while needed. Failure to finalize leaves the lease recoverable.
 
-### Reservation and acceptance
+### Worker and failure windows
+
+Delivery is at least once. A timeout can conceal a successful write. A crash after publish but before acknowledgement can also cause replay. A retained job ID suppresses another insertion, but removal or Redis loss ends that protection. The worker may run before acknowledgement, so it checks the event and order together regardless of relay status. Invalid payloads fail without automatic retries. Missing or mismatched events, unpaid or non-READY orders, assignments and pending offers stop processing.
+
+The processor passes restaurant coordinates to `findNearestEligibleRiders`. It returns an advisory list to the worker, which moves the same job to delayed for five minutes even when the list is empty. This uses the job lock token and BullMQ's delayed signal. It spends no failure attempts, stores no rider locations in the job and records no dispatch success. Every later delivery starts from current state. A future offer transaction must recheck under lock. Delayed work consumes Redis memory until resolved.
+
+If a worker dies, its job lock expires and BullMQ's stalled-job check can make the job available again. Repeated stalls or exhausted processing retries can leave failed jobs. Automatic retries use exponential backoff. Failed and completed retention is bounded by count. A Redis loss after PROCESSED leaves no pending publication in PostgreSQL. Use Redis persistence and a no-eviction policy, monitor overdue leases, failed jobs and READY age, and follow the [operator replay procedure](README.md#recover-dispatch-work) after an incident. Recovery uses the durable event and checks eligibility again. There is no automatic sweep of acknowledged events.
+
+The [configuration and startup guide](README.md#asynchronous-dispatch) lists validated limits. Run `npm run dev` or build and use `npm start` for one application instance.
+
+### Future reservation and acceptance
 
 Use a consistent locking order for the order, rider and offer rows in all competing transactions. Recheck eligibility after locks are acquired.
 

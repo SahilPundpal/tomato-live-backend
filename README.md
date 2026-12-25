@@ -2,7 +2,7 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and pending dispatch events. Swagger UI documents the API. Refunds, automatic dispatch, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and dispatch events. A BullMQ worker checks nearby riders for paid READY orders. Swagger UI documents the API. Refunds, rider offers, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
 
 ## Getting started
 
@@ -53,9 +53,9 @@ Each service has its own named volume and health check. Redis uses append-only p
 - HTTP startup requires `JWT_SECRET`, exactly 32 cryptographically random bytes encoded as 64 hexadecimal characters. Supply a separate key for each deployment. `JWT_EXPIRES_IN` defaults to `24h` and accepts a positive integer followed by `s`, `m`, `h` or `d` up to seven days. Tests use ephemeral keys. Prisma commands require no JWT settings.
 - HTTP startup also requires a separate `PAYMENT_WEBHOOK_SECRET`. Supply the exact organizer-provided string separately on the competition deployment. Do not decode it or reuse the JWT key. Quote significant spaces in local environment files. `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` accepts 1–3600 whole seconds and defaults to 300. Prisma commands need neither setting.
 
-Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
+Invalid configuration stops startup before opening sockets. When a configured dependency is offline, HTTP still starts. Prisma and readiness share one PostgreSQL pool. Connection acquisition allows three seconds, SQL statements have a ten-second server timeout and the readiness query keeps a one-second client timeout. The location and readiness Redis client starts connecting in the background, with a 1.5-second connection timeout, one-second command timeout and reconnect delays capped at two seconds. Offline commands fail immediately. Each readiness request checks both services again, allowing recovery without a restart.
 
-On SIGINT or SIGTERM the server stops accepting new requests, drains existing requests, then closes the pool and Redis client. Duplicate signals do not repeat cleanup. A ten-second deadline bounds shutdown.
+On SIGINT or SIGTERM the server stops accepting requests, polling and taking jobs. It drains HTTP, location cleanup, relay publications and active worker jobs before closing shared connections. Duplicate signals do not repeat cleanup. A 30-second deadline bounds shutdown.
 
 ## Database workflow
 
@@ -107,9 +107,9 @@ npm run infra:test:down
 
 `npm run test:infra` runs one test file at a time. This limits overlapping pool startup, fixture setup and teardown after earlier runs hit test deadlines. Each concurrency test still runs its HTTP requests and PostgreSQL transactions in parallel. The ordinary suite keeps its own worker defaults and needs no external services.
 
-The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. The Redis test deletes only its own unique, expiring key. Stopping tests preserves both test volumes.
+The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. Redis tests remove only their own keys and randomly prefixed queues. Dispatch tests restrict claims to their own event IDs. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. To simulate dispatch it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. It waits for the compiled relay to publish and the worker to delay the job without writing an offer. To simulate subsequent acceptance it creates an accepted offer, assignment and active rider slot directly in the isolated test database. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
@@ -334,7 +334,47 @@ Status names are case-sensitive. A supplied reason must be nonblank, free of con
 
 HTTP 200 returns the order directly with `id`, `status`, `total`, `updated_at` and applicable ISO fields such as `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at` or `cancelled_at`. The restaurant view omits the delivery address. GET and creation replay reflect committed changes. Repeating a status update returns 409. Use GET to check the result after an interrupted response.
 
-Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery while rider assignments require fixtures. A READY event records work for future dispatch. No worker currently consumes it.
+Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery while rider assignments require fixtures. READY commits the event that starts background dispatch.
+
+## Asynchronous dispatch
+
+Run `npm run dev` locally or `npm run build` followed by `npm start` with the production environment. Each server starts one relay and one BullMQ worker. Use the same PostgreSQL database, Redis database and queue prefix across replicas. Importing the Express app starts neither. No extra HTTP endpoint or separate worker command is needed.
+
+The restaurant gets a response after PostgreSQL commits READY, history and the `ORDER_READY` event together. It need not wait for Redis or rider searches. The relay publishes the event and order UUIDs to the `dispatch` queue. **PROCESSED means publication was confirmed.** It says nothing about whether a rider has been assigned.
+
+The worker checks the current paid READY order, event, assignment and pending offers. It looks for up to five eligible riders within 5 km of the restaurant. With or without candidates, eligible jobs return to the delayed queue for five minutes. This keeps unfinished work available for the future offer transaction. The worker creates no offers, reserves no capacity and changes no orders. Expect a backlog of delayed jobs while orders remain eligible.
+
+### Optional dispatch settings
+
+| Variable               | Default  | Allowed values                                       |
+| ---------------------- | -------- | ---------------------------------------------------- |
+| `DISPATCH_PREFIX`      | `tomato` | 1–80 letters (ASCII), digits, underscores or hyphens |
+| `DISPATCH_CONCURRENCY` | 4        | 1–16 active jobs per process                         |
+| `DISPATCH_BATCH`       | 10       | 1–50 events per poll                                 |
+| `DISPATCH_POLL_MS`     | 1000     | 100–60000 ms between batches                         |
+| `DISPATCH_LEASE_MS`    | 30000    | 5000–300000 ms                                       |
+| `DISPATCH_ATTEMPTS`    | 4        | 1–10 attempts including the first                    |
+| `DISPATCH_BACKOFF_MS`  | 1000     | 100–60000 ms initial worker retry delay              |
+
+### Recover dispatch work
+
+Publication is at least once. During an outage, pending events wait for Redis or retry with exponential backoff capped at five minutes. A crashed relay leaves a lease that another poll can reclaim. Repeated publication uses the same job ID. The worker rechecks PostgreSQL even for duplicates. Failed processing attempts back off exponentially. BullMQ can recover stalled jobs after a worker crash. Retention is limited to 500 completed and 1,000 failed jobs.
+
+After Redis data loss or exhausted worker retries, fix the cause first. Check for eligible **published** events in PostgreSQL. This query also returns healthy delayed jobs. Review in batches, advancing by event ID for larger results.
+
+```sql
+SELECT e.id AS event_id, o.id AS order_id
+FROM dispatch_outbox e JOIN orders o ON o.id = e.order_id
+WHERE e.event_type = 'ORDER_READY' AND e.status = 'PROCESSED'
+  AND o.status = 'READY' AND o.payment_status = 'PAID'
+  AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.order_id = o.id)
+  AND NOT EXISTS (SELECT 1 FROM rider_offers f WHERE f.order_id = o.id AND f.status = 'PENDING')
+ORDER BY e.id LIMIT 100;
+```
+
+After building, run `npm run dispatch:recover -- <event-uuid>` with the same settings as the server. Replace the placeholder with one event ID. The command reads the environment and loads missing settings from a local `.env` if present. It checks eligibility again, republishes a missing job under its original ID or retries a retained failed or completed job with a fresh attempt budget. It leaves active, waiting and delayed jobs alone. Concurrent recovery can race a state change. Recheck after an error. Leave PENDING and expired PROCESSING records to the relay.
+
+Run `npx vitest run tests/unit/dispatch.test.ts tests/infra/dispatch.test.ts --maxWorkers=1` against the test services for the focused checks. See [Dispatch delivery and recovery](ARCHITECTURE.md#dispatch-delivery-and-recovery) for the failure windows.
 
 ## Mock payments
 
@@ -531,6 +571,7 @@ Unknown routes return HTTP 404 with code `NOT_FOUND`. Malformed JSON returns HTT
 src/
   app.ts                     Express setup and route registration
   server.ts                  HTTP listener and connection lifecycle
+  recover-dispatch.ts        Operator replay for one published event
   readiness.ts               Concurrent probes and deadlines
   config/
     env.ts                   Zod validation and test isolation
@@ -543,6 +584,7 @@ src/
     errorHandler.ts          JSON error responses
     notFound.ts              Unmatched routes
   modules/auth/              Routes, controllers, validation and persistence
+  modules/dispatch/          Settings, outbox relay, queue, processor and lifecycle
   modules/evaluation/        Simulator account generation and nearby pickup points
   modules/orders/            Placement, money, access checks and serialization
   modules/payments/          Raw webhook, signature checks and payment transaction
@@ -606,4 +648,5 @@ tsconfig.build.json          Application-only build
 - Codex wrote failing webhook and OpenAPI tests, implemented signed mock payments, extracted shared numeric and locking helpers, and updated the compiled lifecycle test and documentation. The integration tests exercise PostgreSQL with synthetic provider events. No external payment service was involved.
 - Codex reviewed order and payment behavior, limited infrastructure file concurrency, batched fixture cleanup, and added PostgreSQL tests for overlapping notifications, cancellation, acceptance, independent pools, restart and recovery. The test harness controls lock order while PostgreSQL performs all row locks and writes.
 - Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. This stage covered ingestion.
-- Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. Dispatch and reservations remain future work.
+- Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. That stage left dispatch and reservations for later.
+- Codex wrote failing dispatch tests before adding the BullMQ queue, PostgreSQL relay, worker and operator replay command. It extended the compiled smoke test and documented recovery. Tests exercise local services and injected failures. No production load test or real offer creation was performed.

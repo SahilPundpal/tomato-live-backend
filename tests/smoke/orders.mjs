@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
 import SwaggerParser from '@apidevtools/swagger-parser';
 import { z } from 'zod';
 import { createApp } from '../../dist/app.js';
 import { createDatabase } from '../../dist/config/database.js';
 import { parseEnv } from '../../dist/config/env.js';
 import { createRedis } from '../../dist/config/redis.js';
+import { parseDispatchEnv } from '../../dist/modules/dispatch/config.js';
+import {
+  createDispatchQueue,
+  jobId,
+} from '../../dist/modules/dispatch/queue.js';
+import { startDispatch } from '../../dist/modules/dispatch/runtime.js';
 import { createLocationStore } from '../../dist/modules/riders/rider.location.js';
 import { findNearestEligibleRiders } from '../../dist/modules/riders/rider.selection.js';
 import { verifyToken } from '../../dist/utils/jwt.js';
@@ -289,8 +296,51 @@ try {
     1,
   );
   assert.equal(await prisma.assignment.count({ where: { orderId } }), 0);
+  const event = await prisma.dispatchOutbox.findFirstOrThrow({
+    where: { orderId },
+  });
+  const dispatch = parseDispatchEnv({
+    DISPATCH_PREFIX: 'tomato-smoke-' + randomUUID(),
+    DISPATCH_POLL_MS: '100',
+  });
+  const observer = createDispatchQueue(env.REDIS_URL, dispatch);
+  const stopDispatch = startDispatch(
+    prisma,
+    locations,
+    env.REDIS_URL,
+    dispatch,
+    [event.id],
+  );
+  try {
+    const deadline = Date.now() + 10000;
+    for (;;) {
+      const job = await observer.getJob(jobId(event.id));
+      if (
+        (await job?.getState()) === 'delayed' &&
+        (await prisma.dispatchOutbox.count({
+          where: { id: event.id, status: 'PROCESSED' },
+        }))
+      )
+        break;
+      assert.ok(
+        Date.now() < deadline,
+        'Expected confirmed publication and deferred dispatch',
+      );
+      await wait(50);
+    }
+    assert.equal(await prisma.riderOffer.count({ where: { orderId } }), 0);
+    assert.equal(await prisma.assignment.count({ where: { orderId } }), 0);
+    console.log('READY relayed and deferred without an offer or assignment');
+  } finally {
+    try {
+      await stopDispatch();
+      await observer.obliterate({ force: true });
+    } finally {
+      await observer.close();
+    }
+  }
   const riderId = rider.id;
-  // Dispatch is still a fixture. Payment and status updates use HTTP.
+  // Offer acceptance is still a fixture. Payment and status updates use HTTP.
   await prisma.$transaction(async (tx) => {
     const offer = await tx.riderOffer.create({
       data: {

@@ -1,21 +1,27 @@
 import { Redis } from 'ioredis';
 
-export function createRedis(url: URL) {
-  const client = new Redis({
+export function redisOptions(url: URL) {
+  return {
     host: url.hostname.replace(/^\[|\]$/g, ''),
     port: Number(url.port || 6379),
     username: decodeURIComponent(url.username) || undefined,
     password: decodeURIComponent(url.password) || undefined,
     db: Number(decodeURIComponent(url.pathname.slice(1))),
     tls: url.protocol === 'rediss:' ? { rejectUnauthorized: true } : undefined,
-    lazyConnect: true,
     connectTimeout: 1_500,
+    retryStrategy: (attempt: number) => Math.min(attempt * 250, 2_000),
+  };
+}
+
+export function createRedis(url: URL) {
+  const client = new Redis({
+    ...redisOptions(url),
+    lazyConnect: true,
     commandTimeout: 1_000,
     enableOfflineQueue: false,
     // A reconnect must not replay an old GPS write with a new ingestion time.
     autoResendUnfulfilledCommands: false,
     maxRetriesPerRequest: 1,
-    retryStrategy: (attempt) => Math.min(attempt * 250, 2_000),
   });
 
   client.on('error', () => {
