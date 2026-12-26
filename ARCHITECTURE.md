@@ -2,11 +2,20 @@
 
 ## Current runtime
 
-Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. A background relay and worker deliver READY events, reserve capacity and expire rider offers. Refunds, rider assignment APIs, live tracking and AI integrations are future work.
+Tomato Live is a modular monolith. Express exposes `GET /health` for liveness and `GET /ready` for dependency checks. Authentication, evaluation actors, order placement, retrieval, signed payment webhooks and status transitions use the shared database module. A background relay and worker deliver READY events, reserve capacity and expire rider offers. Riders accept offers through the API. Customers track orders over SSE and can ask about current facts.
 
 ```mermaid
 flowchart LR
     HTTP[HTTP requests] --> App[Express]
+    App --> Accept[Rider acceptance]
+    Accept --> Prisma
+    App --> Tracking[Customer SSE]
+    Tracking --> Redis
+    Tracking --> Prisma
+    App --> Support[Support and operations]
+    Support --> Prisma
+    Support --> Redis
+    Support -->|Filtered intent| Groq[Groq tool selection]
     App --> Health[Liveness]
     App --> Ready[Readiness]
     Ready --> Pool[Shared pg.Pool]
@@ -101,7 +110,7 @@ The initial read avoids new writes on ordinary retries. When simultaneous reques
 
 Contenders can perform redundant work before rollback. Shared restaurant locks allow other orders to proceed, and the recovery path never loops or waits on an application timer. If no transaction commits, the key remains reusable. If a response is lost after commit, even a different app instance or restarted process can resolve the retry through PostgreSQL. Process-local locks or caches alone cannot coordinate separate pools or survive a restart.
 
-The integration tests synchronize real transactions before their first write, check PostgreSQL unique violations, count committed rows and exercise separate pools. These guarantees apply to order creation. Dispatch concurrency remains future work.
+The integration tests synchronize real transactions before their first write, check PostgreSQL unique violations, count committed rows and exercise separate pools. These guarantees apply to order creation. Dispatch uses separate order and rider locks described below.
 
 ## Signed mock payments
 
@@ -331,7 +340,7 @@ Pickup requires an open assignment and leaves workload unchanged. Delivery compa
 
 ### Integration boundaries
 
-The compiled lifecycle test pays through the signed webhook, waits for a real PENDING offer, then reads it via the rider API. Only the transition from offer to assignment is simulated by a database fixture. Isolated order tests can still seed payment, offer and assignment state.
+The compiled lifecycle test pays through the signed webhook, waits for a real PENDING offer, then reads it via the rider API. It accepts the offer over HTTP, checks tracking and support, then completes the delivery. Isolated order tests can still seed payment, offer and assignment state.
 
 ## Dispatch delivery and recovery
 
@@ -386,12 +395,111 @@ The [configuration and startup guide](README.md#asynchronous-dispatch) lists val
 
 `GET /api/riders/:id/offers` requires the active rider's own profile UUID and a Bearer token. The no-store response contains only `offer_id` and `order_id` pairs for PENDING rows with `expires_at > clock_timestamp()`, ordered by deadline and offer ID. It returns an empty array inside `offers` when none qualify. This query uses the rider, status and expiry index and needs no Redis read.
 
-The API cutoff is exact. Capacity release and redispatch can lag under load or during outages. Long-lived READY orders accumulate history. Database checks protect the numeric bounds, while the transaction maintains the relationship between counters and offers. Acceptance, creation of an assignment and conversion to active workload remain future work. The current status policy disallows cancellation after READY.
+The API cutoff is exact. Capacity release and redispatch can lag under load or during outages. Long-lived READY orders accumulate history. Database checks protect the numeric bounds, while the transaction maintains the relationship between counters and offers. The current status policy disallows cancellation after READY.
 
 Codex assisted with the transaction design, implementation, tests, documentation and local measurements. The integration tests use isolated services and controlled state for most deadlines, plus one real 30-second queue cycle.
 
+## Offer acceptance
+
+```mermaid
+sequenceDiagram
+    participant R as Owning rider
+    participant API as Rider endpoint
+    participant DB as PostgreSQL
+    participant T as Tracking hub
+    R->>API: POST offer acceptance
+    API->>DB: Discover order for rider and offer
+    API->>DB: BEGIN and lock order, pending offer, rider and account
+    API->>DB: Recheck active owner, READY, PAID and no assignment
+    API->>DB: Accept only if clock_timestamp() is before expiry
+    alt Valid reservation
+        API->>DB: Decrement reserved, increment active, insert assignment
+        API->>DB: COMMIT
+        API->>T: Invalidate order
+        API-->>R: 200 with assignment and READY
+    else Lost race or missing slot
+        API->>DB: ROLLBACK
+        API-->>R: 409
+    end
+```
+
+`src/modules/riders/accept.ts` scopes discovery to the bearer profile. It locks the account for share and rider for update. The discovery read grants no authority. The deadline comparison uses the actual instant sampled after lock waits. Only the recorded response time is truncated to milliseconds. A duplicate is a safe conflict. A failed assignment insert rolls back the offer and both counters. Acceptance adds an assignment and preserves status history. The existing assigned-rider state transitions take over from here.
+
+### Expiry and reassignment
+
+```mermaid
+flowchart TD
+    Wake[Delayed job or PostgreSQL sweep] --> Lock[Lock order then pending offer then rider]
+    Lock --> Pending{Still pending?}
+    Pending -->|No| Done[No counter change]
+    Pending -->|Yes| Due{Database deadline reached?}
+    Due -->|No| Later[Defer remaining interval]
+    Due -->|Yes| Expire[Expire offer and release one reservation]
+    Expire --> Eligible{Still paid READY and unassigned?}
+    Eligible -->|Yes| Outbox[Insert fresh event in same transaction]
+    Outbox --> Commit[Commit]
+    Eligible -->|No| Commit
+    Commit --> Relay[Relay picks up any new event]
+    Relay --> Worker[Worker rotates eligible candidates]
+```
+
+A row either changes from PENDING to ACCEPTED or from PENDING to EXPIRED. No timer subtracts an active delivery. The READY repair query loads the latest event and eligibility with one bounded page query and a lateral lookup. Healthy Redis jobs avoid an extra event read. Stale hints cannot create an assignment because dispatch revalidates under the order lock.
+
+## Live tracking
+
+```mermaid
+sequenceDiagram
+    participant C as Customer
+    participant B as API instance B
+    participant D as PostgreSQL and Redis GEO
+    participant P as Redis PubSub
+    participant A as API instance A
+    C->>B: GET track with Bearer
+    B->>D: Verify customer and read owned order
+    B->>P: Subscribe once per active process
+    B-->>C: Snapshot
+    A->>D: Commit assignment, status or GPS update
+    A->>P: Publish changed order or rider ID
+    P-->>B: Invalidate watched orders
+    B->>D: Refresh facts in batches
+    B-->>C: Named update with full facts and timestamp
+    B-->>C: Final status and end
+```
+
+`src/modules/tracking/stream.ts` groups responses by authorized order. The Redis subscriber has its own connection, shared across streams. Order ownership is immutable through this API. The stream checks authorization on connect and reconnect. Long-lived connections do not continuously revalidate the bearer. A 25 ms coalescing window and batches of 100 orders bound read fan-out. Fresh locations come only from active assignments. Pub/Sub carries IDs. Other customer records and credentials never enter the payload.
+
+After subscribing, after Redis reconnect, and every five seconds, the hub refreshes watched state to cover missed notifications. A process without a Redis client uses a one-second repair interval. Multiple changes can collapse into one full update. This is a current-state stream, so clients needing every transition should consult durable history. The hub closes terminal streams, drops backpressured sockets, clears timers and disconnects the subscriber when idle. Server shutdown closes the hub before disposing shared resources.
+
+## Grounded support and delays
+
+```mermaid
+flowchart TD
+    Customer --> Auth[Authenticate and check customer ownership]
+    Auth -->|Denied| Reject[HTTP error]
+    Auth -->|Allowed| Key{Groq key available?}
+    Key -->|Yes| Model[Send filtered intent and fixed tool schemas]
+    Model --> Validate{Allowlisted names and empty arguments?}
+    Validate -->|Yes| Call[Provider selection]
+    Key -->|No| Fallback[Local intent selection]
+    Validate -->|No or provider error| Fallback
+    Call --> Tools[Execute tools bound to authorized order]
+    Fallback --> Tools
+    Tools --> Facts[PostgreSQL records and fresh Redis positions]
+    Facts --> Answer[Template answer, facts, source and tool names]
+```
+
+`src/modules/support/support.ts` bounds requests to 500 characters, one provider round and five allowed tools. It excludes raw identifiers and question text from the provider prompt. A shared read under the customer and order IDs supplies consistent tool results. Only local templates produce factual text. `tracking/facts.ts` also supplies ETA and delay classifications to SSE and the admin view. See [README](README.md) for thresholds and examples. Model availability and generated tool selection require a live credential to test.
+
+## Optional policies and scaling
+
+- A Redis script atomically increments a per-subject counter and sets its first-hit TTL. Registration and login share an IP quota, and support uses the authenticated customer. If the store fails, the application continues serving requests. Use ingress quotas as a second layer.
+- `DISPATCH_BATCHING` filters candidates under the rider lock. An existing open assignment or pending reservation counts as work. Pair only READY orders with pickups within 750 m and deliveries within 1.5 km. Try the older pickup first and compare both drop-off sequences. Pick the shorter feasible route that adds at most 1.5 km to either onboard trip. Limit workload to the smaller of two and rider capacity. The second compatible acceptance can return a suggested route. This is a reservation-time heuristic. Pickup can progress before the second acceptance, and route order is advisory.
+- `DISPATCH_SURGE` samples the oldest 250 paid READY orders without a pending offer or assignment. Count nearby pickups inside the base radius and compare with spare slots from eligible nearby riders. When demand exceeds that estimate, expand the search once to 1.5 times the radius capped at 100 km. Nearest-candidate order, offer rotation, locks and capacity checks remain. The sample can miss a local spike. Route compatibility may reduce real supply. Both policies default off.
+- 50,000 daily orders average 0.58/s. Even 100 riders add roughly 20 pings/s plus polling. Use [measured results](README.md#local-measurements) as a short local baseline. Monitor READY age, oldest unclaimed event, expiry lag, pool waits, Redis latency, live streams and fallback rate by replica. Each process adds ten possible PostgreSQL connections plus Redis connections. Budget all replicas against managed limits and reserve headroom for migrations. The hot identity check joins current user and profiles once. It still checks account activity and signed role on every request.
+- Before wider rollout, measure peak traffic and long-lived SSE fan-out across hosts, instrument slow SQL, calibrate travel times, shard regional GEO keys if needed and separate worker processes when their load warrants it. Revisit the bounded candidate window, offer history retention and stream reauthorization for long sessions.
+
 ## Migration and dependency decisions
 
-The npm migration scripts select a verified local Compose database. SQL diffs are proposals for review. Preserve custom checks and partial indexes when changing the schema, and add new migration files for subsequent changes. Test fixtures use isolated local services and roll back their transactions. Deployment migrations and Neon credentials are outside this stage.
+Local migration scripts select a verified local Compose database. SQL diffs are proposals for review. Preserve custom checks and partial indexes when changing the schema, and add new migration files for subsequent changes. Test fixtures use isolated local services and roll back their transactions. The separate `db:production:deploy` command requires production mode and uses the injected database URL with `prisma migrate deploy`. The CLI ships as a production dependency for this release step.
 
 Prisma CLI, client and adapter are pinned together on 7.10.1. npm overrides under Prisma and its configuration package select patched 3.x versions of mysql2 and effect for the CLI dependency tree. Review these overrides on the next Prisma upgrade. The application uses PostgreSQL only.

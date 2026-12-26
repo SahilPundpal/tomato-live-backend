@@ -2,7 +2,103 @@
 
 Tomato Live is a backend project for food delivery dispatch and live order tracking.
 
-The Express application supports customer registration, password login, authenticated profiles, optional evaluation actors, order placement, retrieval, signed mock payment webhooks, status updates and rider location pings. PostgreSQL stores order history and dispatch events. A BullMQ worker reserves capacity and creates expiring offers for paid READY orders. Swagger UI documents the API. Refunds, offer acceptance, rider assignment APIs, live tracking and AI support are still planned. See [Architecture](ARCHITECTURE.md) for the authorization rules and transaction boundaries.
+The API takes an order from placement through signed payment, restaurant preparation, asynchronous rider dispatch, live delivery tracking and completion. Customers can ask questions grounded in their own order records. Refunds and public hosting are outside the implementation.
+
+## Assessment guide
+
+The city target is 50,000 orders a day. The time-critical step is matching a paid READY order with a nearby available rider while several workers and clients may be racing. Express and strict TypeScript handle HTTP, PostgreSQL and Prisma own business state, Redis GEO tracks fresh positions, and BullMQ runs dispatch and expiry. See [Architecture](ARCHITECTURE.md) for diagrams and [Walkthrough](docs/WALKTHROUGH.md) for a 20-minute demo.
+
+| Area    | Implementation and evidence                                                                                                   |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| M1      | Argon2id, JWT, current identity, role and resource checks, Zod and consistent HTTP errors                                     |
+| M2      | Transactional state machine, history and customer-scoped idempotency                                                          |
+| M3      | Redis GEO, five-second GPS cadence and exact 60-second freshness cutoff                                                       |
+| M4      | Outbox, nearest eligible dispatch, 30-second reservations, acceptance and recovery                                            |
+| M5      | Customer SSE across processes, fresh snapshots and geographic ETA                                                             |
+| M6      | Raw-body HMAC verification, replay rejection and durable payment                                                              |
+| M7      | Groq tool selection and authorized local facts. Provider mocked in tests, fallback exercised over HTTP. Live key still needed |
+| G1      | PostgreSQL, Redis, queue, competing HTTP requests, lock waits, rollback and recovery tests                                    |
+| G2      | Real HTTP simulator with isolated persisted-state checks                                                                      |
+| Bonuses | Shared rate limits enabled. Route compatibility and demand-based radius individually opt-in                                   |
+
+### HTTP entry points
+
+Open `/docs` or download `/openapi.json`. `GET /` links to the API and probes. Use `GET /health` for process health and `GET /ready` for dependencies.
+
+| Calls under `/api`                                                                               | Caller                                                 |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| POST `/auth/register`, POST `/auth/login`, GET `/auth/me`                                        | Public registration and login, then bearer identity    |
+| POST `/eval/actors`                                                                              | Only when explicitly enabled for evaluation            |
+| POST `/orders`, GET `/orders/:id`, POST `/orders/:id/status`                                     | Customer places, authorized parties read or transition |
+| POST `/payments/webhook`                                                                         | Provider signature                                     |
+| POST `/riders/:id/location`, GET `/riders/:id/offers`, POST `/riders/:id/offers/:offerId/accept` | Owning rider profile                                   |
+| GET `/orders/:id/track`, POST `/support/ask`                                                     | Owning customer                                        |
+| GET `/admin/delays?limit=50&offset=0`                                                            | Admin                                                  |
+
+### PowerShell delivery demo
+
+Run `npm.cmd run build` followed by `npm.cmd run test:smoke` with the dedicated migrated test services for an automated demo. For manual testing, use the evaluation response below as `$actors`, create and pay an order for its first customer, then mark it ACCEPTED and READY as the restaurant. Keep a nearby rider online by sending GPS every five seconds. Use a rider with a pending offer. Set `$orderId` to the order UUID.
+
+```powershell
+$base = 'http://localhost:3000/api'
+$r = $actors.riders[0]
+$customerToken = $actors.customers[0].token
+$headers = @{ Authorization = "Bearer $($r.token)" }
+$path = "$base/riders/$($r.id)/offers"
+$offer = (Invoke-RestMethod -Uri $path -Headers $headers).offers | Where-Object order_id -eq $orderId | Select-Object -First 1
+if ($offer) {
+  Invoke-RestMethod -Method Post -Uri "$path/$($offer.offer_id)/accept" -Headers $headers
+}
+curl.exe -N -H "Authorization: Bearer $customerToken" "$base/orders/$orderId/track"
+```
+
+Acceptance needs no body. HTTP 200 returns `{"id":"<order>","order_id":"<order>","status":"READY","total":250,"offer_id":"<offer>","assignment_id":"<assignment>"}`. Repetition, expiry and lost races return 409 with no extra slot conversion. Invalid IDs return 400, invalid authentication 401, wrong role 403 and missing or inaccessible rider or offer 404. Only the assigned rider can proceed through PICKED_UP and DELIVERED.
+
+The first SSE frame looks like this before assignment. Each subsequent `assignment`, `location`, `status` or `eta` event carries the same complete shape. An active location contains `lat`, `lng` and `last_seen_at`. Comments every 15 seconds keep the stream open. Reconnect with a bearer token for a fresh snapshot. The stream ends at delivery or cancellation. Browser clients need a streaming fetch that accepts authorization headers.
+
+```text
+event: snapshot
+data: {"id":"<order>","status":"READY","total":250,"payment_status":"PAID","assigned":false,"rider_id":null,"location":null,"eta_minutes":null,"eta_kind":"unavailable","delay_reason":"AWAITING_RIDER","timestamp":"2026-01-01T12:00:00.000Z"}
+
+```
+
+GET order and tracking both expose `eta_minutes` and `eta_kind`. Haversine kilometres to pickup plus delivery are multiplied by 1.3 and divided by 24 km/h, converted to minutes, then increased by three minutes for pickup. After pickup only the direct remaining leg counts. Round up to at least one minute. Assignment starts at READY, so normal trips have no remaining prep time. Missing or stale positions, missing assignments and cancellations give null/unavailable. Delivery gives zero/delivered. These estimates exclude traffic, route restrictions and any extra batch stops.
+
+### Grounded support and operations
+
+```powershell
+$body = @{ order_id = $orderId; question = 'Has my payment succeeded?' } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "$base/support/ask" -Headers @{Authorization="Bearer $customerToken"} -ContentType 'application/json' -Body $body
+```
+
+Example response before assignment with no provider key:
+
+```json
+{
+  "answer": "Payment status is PAID. Order status is READY. No rider has been assigned. Pickup has not occurred. Arrival estimate unavailable.",
+  "order_id": "<order>",
+  "status": "READY",
+  "payment_status": "PAID",
+  "assigned": false,
+  "eta_minutes": null,
+  "delay_reason": "AWAITING_RIDER",
+  "source": "fallback",
+  "tools": ["get_payment_status", "get_order_status", "get_order_eta"]
+}
+```
+
+[Groq lists the default model for tool use](https://console.groq.com/docs/tool-use/overview). One bounded call receives only recognized English intent words. After verifying ownership the backend accepts up to five calls with empty arguments to `get_order_status`, `get_rider_location`, `get_order_eta`, `get_payment_status` and `get_delay_reason`. Backend templates render actual facts. Only validated provider selections yield `source: tool_call`. Missing credentials, timeouts, throttling, unsupported calls or malformed output use the local fallback. To check live integration, supply a private key, restart and inspect `source` and `tools` on the same request. Never paste credentials into Swagger examples.
+
+Admin results include page-local `counts` and `orders`, newest first, up to 100 per page. Delay codes describe current observations and heuristic thresholds. Unpaid and unconfirmed orders show their pending stage. Preparation exceeding 15 minutes after acceptance is flagged. Unassigned READY orders await a rider, with RIDER_UNAVAILABLE after at least one minute without a live offer. Missing fresh GPS on an active assignment indicates RIDER_OFFLINE, while a failed location read yields UNKNOWN. Pickup over ten minutes after assignment and delivery with elapsed time since pickup plus ETA above 30 minutes are flagged. ON_TIME means no current delay signal, including completed delivery. Cancellation gives UNKNOWN. No cause such as weather or traffic is inferred.
+
+To provision an admin, register a new dedicated password account through the normal flow below and privately verify its owner, email and returned UUID. With a privileged database session, bind the two values to this parameterized statement, verify exactly one returned row before committing, and audit the change. Use a fresh login to obtain the admin token. Never elevate an evaluation identity or accept a role from registration.
+
+```sql
+UPDATE users SET role = 'ADMIN', updated_at = CURRENT_TIMESTAMP
+WHERE id = $1::uuid AND email = $2 AND role = 'CUSTOMER'
+  AND is_active AND password_hash IS NOT NULL
+RETURNING id, role;
+```
 
 ## Getting started
 
@@ -69,7 +165,7 @@ On SIGINT or SIGTERM the server stops accepting requests, polling and taking job
 | `npm run db:test:deploy` | Apply pending migration files to the dedicated test database                       |
 | `npm run db:test:status` | Check test migration history                                                       |
 
-Use the npm scripts so `prisma.config.ts` can select the intended local target. Development requires loopback port 5432 and database `tomato_live`. Test commands use the same isolation checks as the infrastructure tests. Production mode and remote migration targets are rejected.
+Use the npm scripts so `prisma.config.ts` can select the intended local target. Development requires loopback port 5432 and database `tomato_live`. Test commands use the same isolation checks as the infrastructure tests. These local scripts reject production mode and remote migration targets. For release migrations use the separate [production runbook](#production-runbook).
 
 For a schema change, start with an up-to-date development database. Create a new timestamped directory in `prisma/migrations/` and run `npm run db:migrate -- --output prisma/migrations/<new_directory>/migration.sql` with the actual directory name. Review the SQL, preserve custom checks and partial indexes, and apply the reviewed file separately to each local database. Never edit a migration already applied. Regenerate the client and run both suites.
 
@@ -105,11 +201,11 @@ npm run bench:locations
 npm run infra:test:down
 ```
 
-`npm run test:infra` runs one test file at a time. This limits overlapping pool startup, fixture setup and teardown after earlier runs hit test deadlines. Each concurrency test still runs its HTTP requests and PostgreSQL transactions in parallel. The ordinary suite keeps its own worker defaults and needs no external services.
+`npm run test:infra` runs one test file at a time. This limits overlapping pool startup, fixture setup and teardown after earlier runs hit test deadlines. Each concurrency test still runs its HTTP requests and PostgreSQL transactions in parallel. The ordinary suite uses two file workers because parallel password hashing repeatedly exceeded the test deadline with the machine default. No timeout was increased. It needs no external services.
 
 The suite explicitly selects test mode and reads local settings from the environment or `.env`. It only accepts loopback targets on ports 5433 and 6380, requires the test database name and rejects URL query options. It compares configured development targets after normalizing host aliases, ports and database names. Changing Redis credentials or database index does not isolate a Redis server. Schema tests roll back their own PostgreSQL transactions and check specific SQL errors. Redis tests remove only their own keys and randomly prefixed queues. Dispatch tests restrict claims to their own event IDs. Stopping tests preserves both test volumes.
 
-The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. It waits for the compiled relay to publish and the worker to reserve a real offer, then checks the rider API and cross-rider denial. A test fixture converts the reservation into an accepted offer, assignment and active slot to exercise the remaining lifecycle. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
+The order smoke test starts the compiled app on a temporary loopback port, enables evaluation in that process and uses independent ephemeral signing keys. It checks health, readiness, Swagger, rider movement and ownership, placement, replay, conflict handling, privacy, the full delivery lifecycle and a separate cancellation. It verifies unpaid rejection, sends a signed payment by HTTP, rejects its replay and checks persisted state. It waits for the compiled relay to publish and the worker to reserve a real offer, then checks the rider API and cross-rider denial. The rider accepts through HTTP. The test checks a duplicate attempt, customer SSE, updated GPS, ETA, grounded support and final capacity. All status changes go through authenticated HTTP requests. The test removes only its own rows and closes its server and connections. Rebuild after source edits before running it again.
 
 With the test services running and migrations applied, run `npx vitest run tests/infra/order-concurrency.test.ts` to repeat the PostgreSQL races, independent application and restart checks. `npm test` includes the fingerprint unit tests and OpenAPI checks.
 
@@ -119,7 +215,7 @@ Run `npx vitest run tests/unit/payment.test.ts` without Docker for signature and
 
 The earlier payment reliability check passed 254 ordinary tests and 353 infrastructure tests. Both standard infrastructure runs passed and left zero fixture rows or other test database connections. The 14 payment concurrency and recovery tests passed in three focused runs. Ten simultaneous copies of one signed event produced one HTTP 200, nine HTTP 409 responses and one stored payment. These checks cover local correctness. Production throughput remains unmeasured.
 
-For production, run `npm run build` followed by `npm start`. Supply `NODE_ENV=production`, both service URLs, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET` and any custom `JWT_EXPIRES_IN` or `PORT` through the deployment environment. The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
+For production, follow the [production runbook](#production-runbook). The start script does not load the development `.env` file. To check the compiled server locally after building, run `node --env-file=.env dist/server.js`.
 
 ## Swagger UI and OpenAPI
 
@@ -157,7 +253,7 @@ The HTTP 200 response has `Cache-Control: no-store`. Placeholders below stand fo
 }
 ```
 
-All fields are required. To bound resource use, each count accepts integers from 0 to 1,000 and `rider_capacity` accepts integers from 1 to 100. The simulator example uses 100 riders, 10 restaurants and 300 customers with capacity 2. Each zero count produces an empty array. Three zeros skip database work. Coordinates must be finite numbers with latitude from −90 to 90 and longitude from −180 to 180. Numeric strings, extra fields and role overrides return HTTP 400 `VALIDATION_ERROR`. There is no ADMIN option.
+All fields are required. To bound resource use, each count accepts integers from 0 to 1,000 and `rider_capacity` accepts integers from 1 to 100. The simulator example uses 100 riders, 5 restaurants and 200 customers with capacity 2. Each zero count produces an empty array. Three zeros skip database work. Coordinates must be finite numbers with latitude from −90 to 90 and longitude from −180 to 180. Numeric strings, extra fields and role overrides return HTTP 400 `VALIDATION_ERROR`. There is no ADMIN option.
 
 Each call creates fresh active accounts with no password. Use their tokens immediately with `/api/auth/me`. JWT subjects always identify users. Customer IDs match `user.id`, rider IDs match `user.riderId` and restaurant IDs match `user.restaurantId`. Restaurant pickup points are within approximately 500 metres of `near`. Riders start with zero active orders and reserved offers. Use their profile IDs and tokens for the location endpoint below.
 
@@ -334,7 +430,7 @@ Status names are case-sensitive. A supplied reason must be nonblank, free of con
 
 HTTP 200 returns the order directly with `id`, `status`, `total`, `updated_at` and applicable ISO fields such as `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at` or `cancelled_at`. The restaurant view omits the delivery address. GET and creation replay reflect committed changes. Repeating a status update returns 409. Use GET to check the result after an interrupted response.
 
-Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery while rider assignments require fixtures. READY commits the event that starts background dispatch.
+Authentication failures return 401, malformed input returns 400 and disallowed role actions return 403. Missing or inaccessible orders return 404. Invalid transitions, unpaid acceptance and inconsistent rider workload return 409. Only the database payment status counts. New orders start PENDING, so use the automated smoke test to exercise delivery through a real assignment. READY commits the event that starts background dispatch.
 
 ## Asynchronous dispatch
 
@@ -392,7 +488,7 @@ Each offer lasts exactly 30 seconds from its PostgreSQL creation timestamp. The 
 
 The worker tries up to ten candidates per delivery, nearest first among those who have yet to receive an offer. Once all available alternatives have been tried, it rotates to the least recently offered rider. A sole eligible rider can receive another offer after expiry. History and geographic search are each bounded at 10,000 records. Without a candidate the worker checks again after 2, 4, 8, 16 and then 30 seconds per attempt. New location pings make riders eligible on a subsequent search.
 
-There is no acceptance operation or final assignment yet. An unanswered READY order can keep rotating and accumulating history. The deadline is precise, while actual release and replacement depend on worker availability and polling latency.
+An accepted offer permanently records the assignment. An unanswered READY order can keep rotating and accumulating history. The deadline is precise, while actual release and replacement depend on worker availability and polling latency.
 
 ### Optional dispatch settings
 
@@ -625,6 +721,71 @@ Unknown routes return HTTP 404 with code `NOT_FOUND`. Malformed JSON returns HTT
 }
 ```
 
+## Production runbook
+
+Deploy one always-on Docker web service with a managed PostgreSQL database and a dedicated persistent Redis service in the same region. Use authenticated TLS connections, a trusted certificate chain and Redis with noeviction, scripting, GEO, Pub/Sub, blocking commands and delayed jobs. Configure backups and test restores. Sleeping instances interrupt dispatch, expiry, reconciliation and SSE. [render.yaml](render.yaml) describes a paid Starter service with manual deploys. Review cost and set secrets privately before provisioning anything.
+
+Production environment checklist (also see [.env.example](.env.example)):
+
+- Set `NODE_ENV=production` and accept platform `PORT` (default 3000). Keep `ENABLE_EVAL_ENDPOINTS=false` except during isolated synthetic evaluation. Anyone reaching that enabled route can mint identities.
+- Supply `DATABASE_URL` for a named PostgreSQL database with `sslmode=verify-full` and `REDIS_URL` using `rediss://` with credentials. Percent-encode special characters. Use a direct database endpoint with migration privileges for deployment and a restricted runtime identity when possible. Compose password fields and `TEST_*` variables are local only.
+- Generate a private `JWT_SECRET` from 32 random bytes encoded in hex. Set a separate `PAYMENT_WEBHOOK_SECRET` shared with the payment sender. Defaults are `JWT_EXPIRES_IN=24h` and `PAYMENT_WEBHOOK_TOLERANCE_SECONDS=300`.
+- Provide `GROQ_API_KEY` for live tool selection. Defaults are `GROQ_MODEL=llama-3.3-70b-versatile` and `GROQ_TIMEOUT_MS=4000`.
+- Estimates default to `ETA_SPEED_KMH=24`, `ETA_ROAD_FACTOR=1.3`, `ETA_PICKUP_MINUTES=3` and `ETA_PREP_MINUTES=15`.
+- Optional dispatch defaults are `DISPATCH_PREFIX=tomato`, `DISPATCH_CONCURRENCY=4`, `DISPATCH_BATCH=10`, `DISPATCH_POLL_MS=1000`, `DISPATCH_LEASE_MS=30000`, `DISPATCH_ATTEMPTS=4`, `DISPATCH_BACKOFF_MS=1000`, `DISPATCH_RADIUS_METRES=5000`, `DISPATCH_BATCHING=false` and `DISPATCH_SURGE=false`. Match settings on replicas and isolate environments.
+- `AUTH_LIMIT_PER_MINUTE=20` is shared by login and registration per IP. `SUPPORT_LIMIT_PER_MINUTE=30` applies per customer. Redis fixed windows return 429 and Retry-After seconds. They fail open during Redis outages. Keep `TRUST_PROXY_HOPS=0` unless all ingress follows a known fixed chain with sanitized forwarded headers and direct access blocked. Set it to that verified hop count. Configure an edge limit as additional protection.
+
+Build on a Docker host and provide a protected environment file outside the repository for the following PowerShell example. Use managed service addresses reachable from the container. Review the pending migrations and take a backup before running the deploy command once per release.
+
+```powershell
+$settings = Join-Path $HOME 'tomato.production.env'
+docker build -t tomato-live:assessment .
+docker run --rm --env-file $settings tomato-live:assessment npm run db:production:deploy
+if ($LASTEXITCODE -ne 0) { throw 'Migration failed' }
+docker run -d --name tomato-live-api --restart unless-stopped --env-file $settings -e PORT=3000 -p 127.0.0.1:3000:3000 tomato-live:assessment
+curl.exe --fail http://localhost:3000/ready
+```
+
+On Render select the Docker blueprint, configure the secret fields and the settings above, and use its pre-deploy command `npm run db:production:deploy`. Use the image CMD, `/ready` and the supplied port. For a Node host with production variables injected, run `npm ci --include=dev`, `npm run build`, `npm run db:production:deploy` and `npm start` in order. The API binds to 0.0.0.0 and starts the relay, workers, reconciliation and cleanup. No startup resets. Allow over 30 seconds for SIGTERM to drain. Verify `/`, `/ready`, `/docs/` and an authenticated stream through the actual public proxy before submission.
+
+If readiness fails check TLS, DNS, ACLs, pool limits and migration state. If dispatch stalls inspect queue failures, READY/payment state, current rider pings and free capacity before running the recovery procedure below. Disable buffering, caching and compression for tracking, forward Authorization, and keep proxy idle timeouts above 15 seconds. For 409 on acceptance fetch a fresh offer list. For 429 obey Retry-After. For repeated fallback inspect model access, quota and timeout without logging keys.
+
+## Simulator and performance
+
+Use the dedicated empty test database and test Redis. Run alone. The local runner starts a compiled ephemeral API with temporary signing keys and a unique queue namespace. It checks committed assignments, counters, offers and orders before removing its own data. The normal run uses 100 moving riders, five restaurants, 200 customers and 200 orders. The load preset sends 300 orders over 120 seconds at capacity two. Each trip is accelerated to recycle slots.
+
+```powershell
+npm.cmd run infra:test:up
+npm.cmd run db:test:deploy
+npm.cmd run build
+npm.cmd run simulate
+npm.cmd run simulate:load
+# Equivalent explicit load settings
+npm.cmd run simulate -- --riders 100 --orders 300 --duration 120 --restaurants 5 --customers 200 --ping 5 --poll 7 --concurrency 16 --drain 90 --lat 21.2514 --lng 81.6296
+npm.cmd run infra:test:down
+```
+
+Only against an explicitly authorized isolated environment, append `--base-url https://your-test-host.example --allow-remote` to the explicit command. Enable evaluation there and supply the matching signing secret privately. External mode has no database audit or cleanup. Disable the actor endpoint after evaluation. Never point this at real customer data.
+
+The 90-second drain starts after submission workflows settle. The timer begins after initial actor creation and GPS warmup and includes drain. HTTP latency starts when a request gets a concurrency slot. Database first-offer latency runs from READY to reservation. Offer-to-accept time includes polling. Queue peaks are periodic samples. HTTP failures, missed deliveries and failed invariants produce nonzero exits. GPS positions move near the city center. These runs test dispatch and correctness with synthetic travel times, without modeling actual road speeds or guaranteeing production capacity.
+
+### Local measurements
+
+Final local run with the load preset and optional dispatch policies off. The last order request left at 119.605 seconds and all 300 reached READY by 120.192 seconds. All 300 were paid, offered, accepted and delivered. The run finished in 126.130 seconds, or 2.38 deliveries/s. The harness counted 6,524 requests including actor setup and initial GPS, with zero errors. Its reported 51.72 requests/s divides this count by the timed window, so it includes warmup requests in the numerator.
+
+| Milliseconds                       |  P50 |  P95 |  P99 |
+| ---------------------------------- | ---: | ---: | ---: |
+| API                                |  157 |  685 | 1060 |
+| Location POST                      |  125 |  341 |  557 |
+| Acceptance POST                    |  402 |  964 | 1258 |
+| READY to first offer, database     | 1410 | 2630 | 3160 |
+| Offer to acceptance, database      | 3320 | 7155 | 8124 |
+| READY response to poll observation | 4386 | 8211 | 9257 |
+
+PostgreSQL held 300 orders, 300 offers and 300 assignments. No duplicate assignments, sampled capacity violations, active or reserved slot leaks, pending offers or stuck orders. Peak waiting plus active was nine. Final waiting, active and failed were zero. There were 70 delayed jobs, consistent with outstanding expiry timers that recheck offer state before releasing anything.
+
+Two earlier load runs delivered 300 each but exited with errors. At two-second polling, eight accepts returned 409 out of 6,987 requests, first-offer P95 was 51,945 ms and peak backlog was 181. After tuning with five-second polling, one accept returned 409 out of 6,482 requests, P95 was 5,774 ms and peak backlog was 27. Changes included a single identity query, fewer reservation and recovery reads, staggering pings, prioritizing submissions and accepts, and finally polling every seven seconds independently of trip completion. Multiple variables changed, so individual effects are unproven.
+
 ## Project structure
 
 ```text
@@ -710,4 +871,5 @@ tsconfig.build.json          Application-only build
 - Codex wrote failing rider endpoint and schema tests, implemented the authenticated Redis GEO and heartbeat store, added real Redis integration and concurrency tests, and extended the compiled smoke flow and local benchmark. This stage covered ingestion.
 - Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. That stage left dispatch and reservations for later.
 - Codex wrote failing dispatch tests before adding the BullMQ queue, PostgreSQL relay, worker and operator replay command. It extended the compiled smoke test and documented recovery. Tests exercise local services and injected failures. No production load test or real offer creation was performed.
-- Codex wrote failing checks for the offers API and dispatch settings, implemented transactional reservations, expiry and reassignment, and added real queue, contention, rollback and recovery tests. The compiled smoke test uses a fixture only for the acceptance and assignment step. The 300-order simulator was not run.
+- Codex wrote failing checks for the offers API and dispatch settings, implemented transactional reservations, expiry and reassignment, and added real queue, contention, rollback and recovery tests. That stage used an assignment fixture in the compiled smoke test.
+- Codex implemented acceptance, SSE, ETA, support, operational views, deployment files, simulator and optional dispatch policies. It updated the smoke test to use the real acceptance endpoint, ran local load tests and prepared the walkthrough. Provider tests use mocks and local fallback. No live Groq key or public deployment was available.
