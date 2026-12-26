@@ -21,6 +21,8 @@ const settings = z.object({
   DISPATCH_ATTEMPTS: integer(4, 1, 10),
   DISPATCH_BACKOFF_MS: integer(1000, 100, 60000),
   DISPATCH_RADIUS_METRES: integer(5000, 1, 100000),
+  DISPATCH_BATCHING: z.enum(['true', 'false']).default('false'),
+  DISPATCH_SURGE: z.enum(['true', 'false']).default('false'),
 });
 
 export function parseDispatchEnv(input: NodeJS.ProcessEnv) {
@@ -40,6 +42,8 @@ export function parseDispatchEnv(input: NodeJS.ProcessEnv) {
     attempts: env.DISPATCH_ATTEMPTS,
     backoffMs: env.DISPATCH_BACKOFF_MS,
     radiusMetres: env.DISPATCH_RADIUS_METRES,
+    batching: env.DISPATCH_BATCHING === 'true',
+    surge: env.DISPATCH_SURGE === 'true',
   };
 }
 export type DispatchConfig = ReturnType<typeof parseDispatchEnv>;

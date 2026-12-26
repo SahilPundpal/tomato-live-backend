@@ -147,6 +147,8 @@ it('creates a customer order with persisted items, history and a scoped key', as
   ).toEqual(items);
   await get(result.id).expect(200, {
     ...result,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
     updated_at: stored.updatedAt.toISOString(),
   });
 });
@@ -175,6 +177,8 @@ it.each([
     expect(row.total.toNumber()).toBe(total);
     await get(result.id).expect(200, {
       ...result,
+      eta_minutes: null,
+      eta_kind: 'unavailable',
       updated_at: row.updatedAt.toISOString(),
     });
   },
@@ -195,6 +199,8 @@ it('stores the exact maximum total and returns a JSON number', async () => {
   expect(result.total).toBe(9999999999.99);
   await get(result.id).expect(200, {
     ...result,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
     updated_at: row.updatedAt.toISOString(),
   });
 });
@@ -703,6 +709,8 @@ it('conceals missing and other customers’ orders and permits admins', async ()
   await get(result.id, await actor('CUSTOMER')).expect(404, missing);
   await get(result.id, await actor('ADMIN')).expect(200, {
     ...result,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
     updated_at: await updatedAt(result.id),
   });
 });
@@ -712,6 +720,8 @@ it('excludes the address for the active owning restaurant and denies others', as
   expect(view.body).toEqual({
     ...result,
     delivery_address: undefined,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
     updated_at: await updatedAt(result.id),
   });
   expect(view.body).not.toHaveProperty('delivery_address');
@@ -739,6 +749,8 @@ it('allows only the active assigned rider', async () => {
   await prisma.assignment.create({ data: { ...relation, offerId: offer.id } });
   await get(result.id, rider).expect(200, {
     ...result,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
     updated_at: await updatedAt(result.id),
   });
   await get(result.id, await actor('RIDER')).expect(404, missing);

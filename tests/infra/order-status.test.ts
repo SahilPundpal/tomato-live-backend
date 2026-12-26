@@ -303,7 +303,7 @@ it('preserves history and payment, releases one active slot, and replays current
   await request(app)
     .get('/api/orders/' + s.id)
     .set('Authorization', 'Bearer ' + s.customer.token)
-    .expect(200, result.body);
+    .expect(200, { ...result.body, eta_minutes: 0, eta_kind: 'delivered' });
   const replay = await s
     .place()
     .expect(200)

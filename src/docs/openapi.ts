@@ -1,4 +1,5 @@
 import type { OpenAPIV3 as API } from 'openapi-types';
+import { livePaths, liveSchemas, limited } from './live.js';
 import { authPaths, authSchemas } from './auth.js';
 import { evaluationPaths, evaluationSchemas } from './evaluation.js';
 import { orderPaths, orderSchemas } from './orders.js';
@@ -36,6 +37,10 @@ const healthPaths: API.PathsObject = {
 };
 
 export function openApi(enabled: boolean): API.Document {
+  for (const route of ['/api/auth/register', '/api/auth/login']) {
+    const responses = authPaths[route]?.post?.responses;
+    if (responses) responses[429] = limited;
+  }
   return {
     openapi: '3.0.3',
     info: {
@@ -51,10 +56,13 @@ export function openApi(enabled: boolean): API.Document {
       { name: 'Orders' },
       { name: 'Payments' },
       { name: 'Riders' },
+      { name: 'Support' },
+      { name: 'Operations' },
       ...(enabled ? [{ name: 'Evaluation' }] : []),
     ],
     paths: {
       ...healthPaths,
+      ...livePaths,
       ...authPaths,
       ...orderPaths,
       ...paymentPaths,
@@ -67,6 +75,7 @@ export function openApi(enabled: boolean): API.Document {
       },
       schemas: {
         ...sharedSchemas,
+        ...liveSchemas,
         ...authSchemas,
         ...orderSchemas,
         ...paymentSchemas,

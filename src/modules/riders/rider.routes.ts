@@ -8,9 +8,21 @@ import {
   updateLocationHandler,
 } from './rider.controller.js';
 import type { LocationStore } from './rider.location.js';
+import { acceptHandler } from './accept.js';
 
-export function riderRouter(auth: AuthDependencies, store?: LocationStore) {
+export function riderRouter(
+  auth: AuthDependencies,
+  notify: (id: string) => void,
+  store?: LocationStore,
+  batching = false,
+) {
   const router = Router();
+  router.post(
+    '/:id/offers/:offerId/accept',
+    authenticate(auth),
+    requireRole(Role.RIDER),
+    acceptHandler(auth.prisma, notify, batching),
+  );
   router.get(
     '/:id/offers',
     authenticate(auth),
@@ -23,7 +35,7 @@ export function riderRouter(auth: AuthDependencies, store?: LocationStore) {
       authenticate(auth),
       requireRole(Role.RIDER),
       json({ strict: false }),
-      updateLocationHandler(store),
+      updateLocationHandler(store, notify),
     );
   return router;
 }

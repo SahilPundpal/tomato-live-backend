@@ -20,7 +20,10 @@ export function listOffersHandler(prisma: PrismaClient): RequestHandler {
   };
 }
 
-export function updateLocationHandler(store: LocationStore): RequestHandler {
+export function updateLocationHandler(
+  store: LocationStore,
+  notify: (id: string) => void,
+): RequestHandler {
   return async (req, res) => {
     const id = riderId.safeParse(req.params.id);
     const point = coordinates.safeParse(req.body);
@@ -28,6 +31,7 @@ export function updateLocationHandler(store: LocationStore): RequestHandler {
     if (!req.user?.riderIsActive || id.data !== req.user.riderId)
       throw new ApiError('RIDER_NOT_FOUND');
     const ms = await store.updateRiderLocation(id.data, point.data);
+    notify(id.data);
     res.set('Cache-Control', 'no-store').json({
       rider_id: id.data,
       ...point.data,

@@ -182,10 +182,22 @@ export const orderSchemas = {
     ],
   } satisfies API.SchemaObject,
   CreatedOrder: object({ ...result, ...lifecycle }, Object.keys(result)),
-  Order: object({ ...result, ...lifecycle, updated_at: timestamp }, [
-    ...Object.keys(result).filter((key) => key !== 'delivery_address'),
-    'updated_at',
-  ]),
+  Order: object(
+    {
+      ...result,
+      ...lifecycle,
+      updated_at: timestamp,
+      eta_minutes: { type: 'integer', nullable: true, minimum: 0 },
+      eta_kind: {
+        type: 'string',
+        enum: ['estimate', 'unavailable', 'delivered'],
+      },
+    },
+    [
+      ...Object.keys(result).filter((key) => key !== 'delivery_address'),
+      'updated_at',
+    ],
+  ),
 };
 
 const unauthorized = response(

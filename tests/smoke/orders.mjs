@@ -82,6 +82,11 @@ try {
     spec.paths['/api/orders']?.post &&
       spec.paths['/api/riders/{id}/location']?.post &&
       spec.paths['/api/riders/{id}/offers']?.get &&
+      spec.paths['/api/riders/{id}/offers/{offerId}/accept']?.post &&
+      spec.paths['/api/orders/{id}/track']?.get &&
+      spec.paths['/api/support/ask']?.post &&
+      spec.paths['/api/admin/delays']?.get &&
+      spec.paths['/api/eval/actors']?.post &&
       spec.paths['/api/payments/webhook']?.post &&
       spec.paths['/api/orders/{id}']?.get &&
       spec.paths['/api/orders/{id}/status']?.post,
@@ -199,7 +204,12 @@ try {
   });
   const path = '/api/orders/' + placed.id;
   const read = await (await call(path, 200, { token: owner.token })).json();
-  assert.deepEqual(read, { ...placed, updated_at: read.updated_at });
+  assert.deepEqual(read, {
+    ...placed,
+    eta_minutes: null,
+    eta_kind: 'unavailable',
+    updated_at: read.updated_at,
+  });
   assert.ok(z.iso.datetime().safeParse(read.updated_at).success);
   await call(path, 404, { token: other.token });
   const where = { customerId: owner.id };
@@ -358,31 +368,64 @@ try {
     }
   }
   const riderId = rider.id;
-  // Offer acceptance is still a fixture. Payment and status updates use HTTP.
-  await prisma.$transaction(async (tx) => {
-    const pending = await tx.riderOffer.findFirstOrThrow({
-      where: { orderId, riderId, status: 'PENDING' },
-    });
-    const offer = await tx.riderOffer.update({
-      where: { id: pending.id },
-      data: {
-        status: 'ACCEPTED',
-        respondedAt: new Date(),
-      },
-    });
-    await tx.assignment.create({
-      data: { orderId, riderId, offerId: offer.id },
-    });
-    await tx.rider.update({
-      where: { id: riderId },
-      data: {
-        activeOrderCount: { increment: 1 },
-        reservedOfferCount: { decrement: 1 },
-      },
-    });
+  const pending = await prisma.riderOffer.findFirstOrThrow({
+    where: { orderId, riderId, status: 'PENDING' },
   });
+  const accept = '/api/riders/' + riderId + '/offers/' + pending.id + '/accept';
+  const assigned = await (
+    await call(accept, 200, { token: rider.token, body: {} })
+  ).json();
+  assert.equal(assigned.status, 'READY');
+  assert.equal(assigned.id, orderId);
+  await call(accept, 409, { token: rider.token, body: {} });
+  const stream = await call(path + '/track', 200, { token: owner.token });
+  assert.match(stream.headers.get('content-type'), /text\/event-stream/);
+  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function nextEvent(type) {
+    while (true) {
+      const index = buffer.indexOf('\n\n');
+      if (index < 0) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done);
+        buffer += chunk.value;
+        continue;
+      }
+      const frame = buffer.slice(0, index);
+      buffer = buffer.slice(index + 2);
+      if (frame.startsWith('event: ' + type + '\n'))
+        return JSON.parse(frame.split('data: ')[1]);
+    }
+  }
+  const snapshot = await nextEvent('snapshot');
+  assert.equal(snapshot.rider_id, riderId);
+  assert.ok(snapshot.eta_minutes > 0);
+  await call(locationPath, 200, {
+    token: rider.token,
+    body: { lat: near.lat + 0.02, lng: near.lng },
+  });
+  const live = await nextEvent('location');
+  assert.ok(live.eta_minutes > snapshot.eta_minutes);
+  const support = await (
+    await call('/api/support/ask', 200, {
+      token: owner.token,
+      body: { order_id: orderId, question: 'When will my order arrive?' },
+    })
+  ).json();
+  assert.equal(support.source, 'fallback');
+  assert.equal(support.eta_minutes, live.eta_minutes);
+  assert.equal(support.assigned, true);
   await transition(rider, 'PICKED_UP');
+  assert.equal((await nextEvent('status')).status, 'PICKED_UP');
   const delivered = await transition(rider, 'DELIVERED');
+  assert.equal((await nextEvent('status')).eta_minutes, 0);
+  assert.ok((await reader.read()).done);
+  assert.equal(await prisma.assignment.count({ where: { orderId } }), 1);
+  assert.equal(
+    (await prisma.rider.findUniqueOrThrow({ where: { id: riderId } }))
+      .reservedOfferCount,
+    0,
+  );
   const assignment = await prisma.assignment.findUniqueOrThrow({
     where: { orderId },
   });
@@ -394,7 +437,7 @@ try {
   );
   assert.deepEqual(
     await (await call(path, 200, { token: owner.token })).json(),
-    delivered,
+    { ...delivered, eta_minutes: 0, eta_kind: 'delivered' },
   );
   const retry = await call('/api/orders', 200, options);
   assert.equal(retry.headers.get('Idempotency-Replayed'), 'true');

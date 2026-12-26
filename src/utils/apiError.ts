@@ -1,4 +1,7 @@
 const errors = {
+  OFFER_NOT_FOUND: [404, 'Offer not found.'],
+  OFFER_UNAVAILABLE: [409, 'Offer expired or no longer available.'],
+  RATE_LIMITED: [429, 'Too many requests. Please try again later.'],
   RIDER_NOT_FOUND: [404, 'Rider not found.'],
   LOCATION_SERVICE_UNAVAILABLE: [
     503,

@@ -17,7 +17,7 @@ export function startDispatch(
   const worker = createDispatchWorker(
     url,
     config,
-    createDispatchProcessor(prisma, locations, config.radiusMetres),
+    createDispatchProcessor(prisma, locations, config.radiusMetres, config),
     queue,
   );
   const outbox = createOutbox(prisma, config, orderIds);

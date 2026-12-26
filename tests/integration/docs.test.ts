@@ -202,15 +202,20 @@ it('validates the default OpenAPI document and protects me and all order operati
     },
   });
   expect(Object.keys(spec.paths ?? {}).sort()).toEqual([
+    '/',
+    '/api/admin/delays',
     '/api/auth/login',
     '/api/auth/me',
     '/api/auth/register',
     '/api/orders',
     '/api/orders/{id}',
     '/api/orders/{id}/status',
+    '/api/orders/{id}/track',
     '/api/payments/webhook',
     '/api/riders/{id}/location',
     '/api/riders/{id}/offers',
+    '/api/riders/{id}/offers/{offerId}/accept',
+    '/api/support/ask',
     '/health',
     '/ready',
   ]);

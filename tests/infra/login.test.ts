@@ -166,6 +166,7 @@ it('returns a generic 500 for database failures in registration, login and ident
   try {
     vi.spyOn(prisma.user, 'findUnique').mockRejectedValue(error);
     vi.spyOn(prisma.user, 'create').mockRejectedValue(error);
+    vi.spyOn(prisma, '$queryRaw').mockRejectedValueOnce(error);
     await me(token).expect(500, expected);
     await login({ email: email(), password }).expect(500, expected);
     await request(app)

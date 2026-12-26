@@ -10,6 +10,9 @@ import {
 import { changeOrderStatus } from './order.status.js';
 import { serializeOrder } from './order.serializer.js';
 import { createOrder, getOrder } from './order.service.js';
+import { factsFor } from '../tracking/facts.js';
+import type { LocationStore } from '../riders/rider.location.js';
+import type { Features } from '../../config/features.js';
 
 export function createOrderHandler(prisma: PrismaClient): RequestHandler {
   return async (req, res) => {
@@ -33,7 +36,10 @@ export function createOrderHandler(prisma: PrismaClient): RequestHandler {
   };
 }
 
-export function statusHandler(prisma: PrismaClient): RequestHandler {
+export function statusHandler(
+  prisma: PrismaClient,
+  notify: (id: string) => void,
+): RequestHandler {
   return async (req, res) => {
     if (!req.user) throw new ApiError('UNAUTHORIZED');
     const id = orderIdSchema.safeParse(req.params.id);
@@ -45,16 +51,26 @@ export function statusHandler(prisma: PrismaClient): RequestHandler {
       id.data,
       input.data,
     );
+    notify(order.id);
     res.json(serializeOrder(order, req.user.role));
   };
 }
 
-export function getOrderHandler(prisma: PrismaClient): RequestHandler {
+export function getOrderHandler(
+  prisma: PrismaClient,
+  locations: LocationStore | undefined,
+  features: Features,
+): RequestHandler {
   return async (req, res) => {
     if (!req.user) throw new ApiError('UNAUTHORIZED');
     const id = orderIdSchema.safeParse(req.params.id);
     if (!id.success) throw new ApiError('VALIDATION_ERROR');
     const order = await getOrder(prisma, req.user, id.data);
-    res.json(serializeOrder(order, req.user.role));
+    const [facts] = await factsFor([order], locations, features);
+    res.json({
+      ...serializeOrder(order, req.user.role),
+      eta_minutes: facts!.eta_minutes,
+      eta_kind: facts!.eta_kind,
+    });
   };
 }

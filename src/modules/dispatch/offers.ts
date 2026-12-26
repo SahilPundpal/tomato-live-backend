@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from '../../generated/prisma/client.js';
 import { lockOrder } from '../orders/order.lock.js';
+import { canBatch } from './policy.js';
 
 export const eligibleOrder = {
   status: 'READY',
@@ -30,26 +31,32 @@ export async function reserveOffer(
   orderId: string,
   riderId: string,
   eventId: string,
+  batching = false,
 ) {
   try {
     return await prisma.$transaction(async (tx) => {
       await lockOrder(tx, orderId);
-      const order = await tx.order.findFirst({
-        where: { id: orderId, ...eligibleOrder },
-        select: { outboxEvents: latestReadyEvent },
-      });
-      if (order?.outboxEvents[0]?.id !== eventId) return 'skip';
+      const [eligible] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT o.id FROM orders o WHERE o.id=${orderId}::uuid AND o.status='READY' AND o.payment_status='PAID'
+        AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.order_id=o.id)
+        AND NOT EXISTS (SELECT 1 FROM rider_offers f WHERE f.order_id=o.id AND f.status='PENDING')
+        AND (SELECT e.id FROM dispatch_outbox e WHERE e.order_id=o.id AND e.event_type='ORDER_READY'
+          ORDER BY e.created_at DESC,e.id DESC LIMIT 1)=${eventId}::uuid`;
+      if (!eligible) return 'skip';
       const [rider] = await tx.$queryRaw<{ id: string }[]>`
    SELECT r.id FROM riders r JOIN users u ON r.user_id = u.id
    WHERE r.id = ${riderId}::uuid AND r.is_active AND u.is_active AND u.role = 'RIDER'
    FOR UPDATE OF r FOR SHARE OF u`;
       if (!rider) return 'next';
-      const reserved = await tx.$executeRaw`
+      if (batching && !(await canBatch(tx, riderId, orderId))) return 'next';
+      const [reserved] = await tx.$queryRaw<{ at: Date }[]>`
    UPDATE riders SET reserved_offer_count = reserved_offer_count + 1, updated_at = clock_timestamp()
    WHERE id = ${riderId}::uuid AND is_active
-     AND active_order_count::bigint + reserved_offer_count < capacity`;
-      if (reserved !== 1) return 'next';
-      const at = await databaseTime(tx);
+     AND active_order_count::bigint + reserved_offer_count < capacity
+     AND (NOT ${batching} OR active_order_count::bigint + reserved_offer_count < 2)
+     RETURNING date_trunc('milliseconds',clock_timestamp()) AS at`;
+      if (!reserved) return 'next';
+      const { at } = reserved;
       return tx.riderOffer.create({
         data: {
           orderId,

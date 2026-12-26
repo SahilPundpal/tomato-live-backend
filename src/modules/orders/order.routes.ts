@@ -10,13 +10,27 @@ import {
 } from './order.controller.js';
 import { exactNumberReviver } from '../../utils/exactNumberReviver.js';
 
-export function orderRouter(auth: AuthDependencies) {
+import type { Tracking } from '../tracking/stream.js';
+import type { LocationStore } from '../riders/rider.location.js';
+import type { Features } from '../../config/features.js';
+export function orderRouter(
+  auth: AuthDependencies,
+  tracking: Tracking,
+  locations: LocationStore | undefined,
+  features: Features,
+) {
   const router = Router();
   router.use((_req, res, next) => {
     res.set('Cache-Control', 'no-store');
     next();
   });
   const verify = authenticate(auth);
+  router.get(
+    '/:id/track',
+    verify,
+    requireRole(Role.CUSTOMER),
+    tracking.subscribe,
+  );
   router.post(
     '/',
     verify,
@@ -29,13 +43,13 @@ export function orderRouter(auth: AuthDependencies) {
     verify,
     requireRole(Role.CUSTOMER, Role.RESTAURANT, Role.RIDER, Role.ADMIN),
     json({ strict: false }),
-    statusHandler(auth.prisma),
+    statusHandler(auth.prisma, tracking.notify),
   );
   router.get(
     '/:id',
     verify,
     requireRole(Role.CUSTOMER, Role.RESTAURANT, Role.RIDER, Role.ADMIN),
-    getOrderHandler(auth.prisma),
+    getOrderHandler(auth.prisma, locations, features),
   );
   return router;
 }

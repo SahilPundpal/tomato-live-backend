@@ -82,30 +82,38 @@ export async function currentIdentity(
   id: string,
   role: Role,
 ) {
-  const user = await prisma.user.findUnique({
-    where: { id },
-    select: {
-      ...publicFields,
-      isActive: true,
-      rider:
-        role === Role.RIDER ? { select: { id: true, isActive: true } } : false,
-      restaurant:
-        role === Role.RESTAURANT
-          ? { select: { id: true, isActive: true } }
-          : false,
-    },
-  });
-  if (!user?.isActive || user.role !== role) throw new ApiError('UNAUTHORIZED');
-  const { name, email, rider, restaurant } = user;
+  // Check the signed identity against current account and profile state in one
+  // round trip on each request. No authorization cache to invalidate.
+  const [user] = await prisma.$queryRaw<
+    {
+      id: string;
+      name: string;
+      email: string;
+      riderId: string | null;
+      riderActive: boolean;
+      restaurantId: string | null;
+      restaurantActive: boolean;
+    }[]
+  >`
+    SELECT u.id,u.name,u.email,r.id AS "riderId",r.is_active AS "riderActive",
+           s.id AS "restaurantId",s.is_active AS "restaurantActive"
+    FROM users u LEFT JOIN riders r ON u.role='RIDER' AND r.user_id=u.id
+    LEFT JOIN restaurants s ON u.role='RESTAURANT' AND s.user_id=u.id
+    WHERE u.id=${id}::uuid AND u.role=${role}::"Role" AND u.is_active`;
+  if (!user) throw new ApiError('UNAUTHORIZED');
+  const { name, email } = user;
   return {
     id: user.id,
     name,
     email,
-    role: user.role,
-    ...(rider && { riderId: rider.id, riderIsActive: rider.isActive }),
-    ...(restaurant && {
-      restaurantId: restaurant.id,
-      restaurantIsActive: restaurant.isActive,
+    role,
+    ...(user.riderId && {
+      riderId: user.riderId,
+      riderIsActive: user.riderActive,
+    }),
+    ...(user.restaurantId && {
+      restaurantId: user.restaurantId,
+      restaurantIsActive: user.restaurantActive,
     }),
   };
 }

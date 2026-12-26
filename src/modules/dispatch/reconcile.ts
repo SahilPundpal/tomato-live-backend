@@ -7,20 +7,19 @@ import { orderScope } from './relay.js';
 type PageRow = { id: string; at: Date; cutoff: Date };
 type Queue = ReturnType<typeof createDispatchQueue>;
 
-async function repair(prisma: PrismaClient, queue: Queue, orderId: string) {
-  const order = await prisma.order.findFirst({
-    where: { id: orderId, ...eligibleOrder },
-    select: {
-      outboxEvents: latestReadyEvent,
-    },
-  });
-  if (!order) return;
-  const event = order.outboxEvents[0];
-  if (event?.status === 'PROCESSED') {
-    await recoverDispatch(prisma, queue, event.id, true);
+type ReadyRow = PageRow & {
+  eventId: string | null;
+  state: string | null;
+  eligible: boolean;
+};
+async function repair(prisma: PrismaClient, queue: Queue, row: ReadyRow) {
+  const orderId = row.id;
+  if (!row.eligible) return;
+  if (row.eventId && row.state === 'PROCESSED') {
+    await recoverDispatch(prisma, queue, row.eventId, true);
     return;
   }
-  if (event && event.status !== 'FAILED') return;
+  if (row.eventId && row.state !== 'FAILED') return;
   // Legacy READY rows without a usable event. Lock and check again across replicas.
   await prisma.$transaction(async (tx) => {
     await lockOrder(tx, orderId);
@@ -74,11 +73,20 @@ export function createReconciler(
     const after = ready
       ? Prisma.sql`AND (ready_at,id)>(${ready.at},${ready.id}::uuid)`
       : Prisma.empty;
-    const rows = await prisma.$queryRaw<PageRow[]>`
-   SELECT id,ready_at AS at,${cutoff} AS cutoff FROM orders WHERE status='READY' AND ready_at<=${cutoff}
-   ${after} ${orderScope(orderIds, Prisma.sql`id`)} ORDER BY ready_at,id LIMIT ${batch}`;
+    const rows = await prisma.$queryRaw<ReadyRow[]>`
+      WITH page AS MATERIALIZED (
+        SELECT id,ready_at,payment_status FROM orders WHERE status='READY' AND ready_at<=${cutoff}
+        ${after} ${orderScope(orderIds, Prisma.sql`id`)} ORDER BY ready_at,id LIMIT ${batch}
+      )
+      SELECT p.id, p.ready_at AS at, ${cutoff} AS cutoff, e.id AS "eventId",e.status::text AS state,
+        (p.payment_status='PAID' AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.order_id=p.id)
+         AND NOT EXISTS(SELECT 1 FROM rider_offers f WHERE f.order_id=p.id AND f.status='PENDING')) AS eligible
+      FROM page p LEFT JOIN LATERAL (
+        SELECT id,status FROM dispatch_outbox WHERE order_id=p.id AND event_type='ORDER_READY'
+        ORDER BY created_at DESC,id DESC LIMIT 1) e ON true
+      ORDER BY p.ready_at,p.id`;
     ready = rows.length === batch ? rows.at(-1) : undefined;
-    return Promise.allSettled(rows.map((row) => repair(prisma, queue, row.id)));
+    return Promise.allSettled(rows.map((row) => repair(prisma, queue, row)));
   }
   return async (connected: boolean) => {
     const expiredResults = await sweepExpired();

@@ -1,4 +1,12 @@
 import express from 'express';
+import type { Redis } from 'ioredis';
+import { parseFeatures, type Features } from './config/features.js';
+import { authenticate } from './middleware/authenticate.js';
+import { requireRole } from './middleware/requireRole.js';
+import { limit } from './middleware/limits.js';
+import { createFacts } from './modules/tracking/facts.js';
+import { trackingHub, type Tracking } from './modules/tracking/stream.js';
+import { ask, operations } from './modules/support/support.js';
 import type { WebhookConfig } from './config/env.js';
 import { paymentRouter } from './modules/payments/payment.routes.js';
 import swaggerUi from 'swagger-ui-express';
@@ -21,6 +29,12 @@ export function createApp(
     webhook?: WebhookConfig;
     locations?: LocationStore;
     enableEvalEndpoints?: boolean;
+    client?: Redis;
+    batching?: boolean;
+    features?: Features;
+    namespace?: string;
+    tracking?: Tracking;
+    provider?: typeof fetch;
   } = {
     postgres: unavailable,
     redis: unavailable,
@@ -30,6 +44,18 @@ export function createApp(
   const app = express();
 
   app.disable('x-powered-by');
+  const features = dependencies.features ?? parseFeatures({});
+  const namespace = dependencies.namespace ?? 'tomato';
+  if (features.TRUST_PROXY_HOPS)
+    app.set('trust proxy', features.TRUST_PROXY_HOPS);
+  app.get('/', (_req, res) =>
+    res.json({
+      service: 'tomato-live-backend',
+      docs: '/docs',
+      health: '/health',
+      ready: '/ready',
+    }),
+  );
 
   const evaluation =
     dependencies.enableEvalEndpoints === true ? dependencies.auth : undefined;
@@ -52,17 +78,58 @@ export function createApp(
   );
 
   // Orders inspect original numeric literals before the general JSON parser.
-  if (dependencies.auth) app.use('/api/orders', orderRouter(dependencies.auth));
+  if (dependencies.auth) {
+    const auth = dependencies.auth;
+    const read = createFacts(auth.prisma, dependencies.locations, features);
+    const tracking =
+      dependencies.tracking ??
+      trackingHub(read, dependencies.client, namespace);
+    const verify = authenticate(auth);
+    app.use(
+      '/api/orders',
+      orderRouter(auth, tracking, dependencies.locations, features),
+    );
+    app.use(
+      '/api/riders',
+      riderRouter(
+        auth,
+        tracking.notify,
+        dependencies.locations,
+        dependencies.batching,
+      ),
+    );
+    app.post(
+      '/api/support/ask',
+      verify,
+      requireRole('CUSTOMER'),
+      limit(
+        dependencies.client,
+        namespace + ':support',
+        features.SUPPORT_LIMIT_PER_MINUTE,
+      ),
+      express.json({ strict: false }),
+      ask(read, features, dependencies.provider ?? fetch),
+    );
+    app.get(
+      '/api/admin/delays',
+      verify,
+      requireRole('ADMIN'),
+      operations(read),
+    );
+    app.post(
+      ['/api/auth/register', '/api/auth/login'],
+      limit(
+        dependencies.client,
+        namespace + ':auth',
+        features.AUTH_LIMIT_PER_MINUTE,
+      ),
+    );
+  }
   // Only the webhook consumes raw bytes. Its signature replaces Bearer authentication.
   if (dependencies.auth && dependencies.webhook)
     app.use(
       '/api/payments',
       paymentRouter(dependencies.auth.prisma, dependencies.webhook),
-    );
-  if (dependencies.auth)
-    app.use(
-      '/api/riders',
-      riderRouter(dependencies.auth, dependencies.locations),
     );
   app.use(express.json());
 

@@ -109,6 +109,11 @@ export async function recoverDispatch(
   eventId: string,
   automatic = false,
 ) {
+  if (automatic) {
+    const state = await queue.getJobState(jobId(eventId));
+    if (state !== 'unknown' && state !== 'failed' && state !== 'completed')
+      return 'already queued';
+  }
   const event = await eligibleEvent(prisma, eventId);
   if (event?.status !== 'PROCESSED') return 'ineligible';
   const job = await queue.getJob(jobId(eventId));

@@ -1,4 +1,7 @@
 import { createApp } from './app.js';
+import { parseFeatures } from './config/features.js';
+import { createFacts } from './modules/tracking/facts.js';
+import { trackingHub } from './modules/tracking/stream.js';
 import { createDatabase } from './config/database.js';
 import { parseEnv, parseJwtEnv, parseWebhookEnv } from './config/env.js';
 import { createRedis } from './config/redis.js';
@@ -11,10 +14,21 @@ const env = parseEnv(process.env);
 const jwt = parseJwtEnv(process.env);
 const webhook = parseWebhookEnv(process.env);
 const dispatch = parseDispatchEnv(process.env);
+const features = parseFeatures(process.env);
 const database = createDatabase(env.DATABASE_URL);
 const redis = createRedis(env.REDIS_URL);
 const locations = createLocationStore(redis.client);
+const tracking = trackingHub(
+  createFacts(database.prisma, locations, features),
+  redis.client,
+  dispatch.prefix,
+);
 const app = createApp({
+  tracking,
+  client: redis.client,
+  namespace: dispatch.prefix,
+  features,
+  batching: dispatch.batching,
   postgres: database.check,
   redis: redis.check,
   locations,
@@ -28,7 +42,7 @@ const app = createApp({
 redis.connect().catch(() => {
   console.warn('Redis initially unavailable, retrying');
 });
-const server = app.listen(env.PORT, () => {
+const server = app.listen(env.PORT, '0.0.0.0', () => {
   console.log(`Tomato Live listening on port ${env.PORT}`);
 });
 const stopCleanup = startLocationCleanup(locations);
@@ -43,7 +57,11 @@ let stopping = false;
 function shutdown() {
   if (stopping) return;
   stopping = true;
-  const drained = Promise.allSettled([stopCleanup(), stopDispatch()]);
+  const drained = Promise.allSettled([
+    tracking.close(),
+    stopCleanup(),
+    stopDispatch(),
+  ]);
 
   const deadline = setTimeout(() => {
     console.error('Shutdown timed out');

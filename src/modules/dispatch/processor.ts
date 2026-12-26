@@ -4,6 +4,7 @@ import type { PrismaClient } from '../../generated/prisma/client.js';
 import type { LocationStore } from '../riders/rider.location.js';
 import { findNearestEligibleRiders } from '../riders/rider.selection.js';
 import { maxGeoCandidates } from '../riders/rider.schemas.js';
+import { surgeRadius } from './policy.js';
 import {
   eligibleOrder,
   expireOffer,
@@ -46,6 +47,7 @@ export function createDispatchProcessor(
   prisma: PrismaClient,
   locations: LocationStore,
   radiusMetres = 5000,
+  policy = { batching: false, surge: false },
 ) {
   return async (input: unknown): Promise<DispatchDecision> => {
     const timer = expiration.safeParse(input);
@@ -68,9 +70,12 @@ export function createDispatchProcessor(
       take: maxGeoCandidates,
     });
     const recent = [...new Set(history.map((row) => row.riderId))];
+    const center = { lat: latitude.toNumber(), lng: longitude.toNumber() };
     const search = {
-      center: { lat: latitude.toNumber(), lng: longitude.toNumber() },
-      radiusMetres,
+      center,
+      radiusMetres: policy.surge
+        ? await surgeRadius(prisma, locations, center, radiusMetres)
+        : radiusMetres,
     };
     let candidates = await findNearestEligibleRiders(prisma, locations, {
       ...search,
@@ -104,6 +109,7 @@ export function createDispatchProcessor(
         orderId,
         riderId,
         parsed.data.eventId,
+        policy.batching,
       );
       if (offer === 'skip') return { kind: 'skip' };
       if (offer !== 'next')

@@ -11,6 +11,7 @@ import { matchesFingerprint, orderFingerprint } from './order.fingerprint.js';
 import { calculateTotal } from './order.money.js';
 import type { OrderInput } from './order.schemas.js';
 import { orderFields } from './order.serializer.js';
+import { deliveryFields } from '../tracking/facts.js';
 
 const duplicateKey = z.object({
   modelName: z.literal('IdempotencyRecord'),
@@ -166,7 +167,7 @@ export async function getOrder(
 ) {
   const order = await prisma.order.findFirst({
     where: { id, ...orderReadScope(user) },
-    select: orderFields,
+    select: { ...orderFields, ...deliveryFields },
   });
   if (!order) throw new ApiError('ORDER_NOT_FOUND');
   return order;
