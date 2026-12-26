@@ -8,12 +8,7 @@ const features = z.object({
   ETA_PICKUP_MINUTES: z.coerce.number().min(0).max(60).default(3),
   ETA_PREP_MINUTES: integer(15, 180),
   GROQ_API_KEY: z.string().trim().optional(),
-  GROQ_MODEL: z
-    .string()
-    .trim()
-    .min(1)
-    .max(120)
-    .default('llama-3.3-70b-versatile'),
+  GROQ_MODEL: z.string().trim().min(1).max(120).default('openai/gpt-oss-20b'),
   GROQ_TIMEOUT_MS: integer(4000, 15000),
   AUTH_LIMIT_PER_MINUTE: integer(20, 10000),
   SUPPORT_LIMIT_PER_MINUTE: integer(30, 10000),

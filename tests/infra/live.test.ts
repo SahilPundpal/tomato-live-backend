@@ -365,6 +365,45 @@ it('binds provider calls to the owner and never renders generated claims or priv
   expect(sent).not.toContain('eyJ');
   expect(sent).toContain('get_order_eta');
 });
+it('includes live rider GPS when Groq only requests status for a location question', async () => {
+  const s = await ready();
+  await s.accept().expect(200);
+  const point = (await locations.getOnlineLocations([s.riderId])).get(
+    s.riderId,
+  )!;
+  const provider = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              {
+                type: 'function',
+                function: { name: 'get_order_status', arguments: '{}' },
+              },
+            ],
+          },
+        },
+      ],
+    }),
+  );
+  const api = createApp({
+    ...deps,
+    provider,
+    features: parseFeatures({ GROQ_API_KEY: randomUUID() }),
+  });
+  const result = await request(api)
+    .post('/api/support/ask')
+    .set('Authorization', 'Bearer ' + s.customer.token)
+    .send({ order_id: s.id, question: 'Where is my order?' })
+    .expect(200);
+  expect(result.body).toMatchObject({
+    source: 'tool_call',
+    tools: ['get_order_status', 'get_rider_location', 'get_order_eta'],
+  });
+  expect(result.text).toContain(`${point.lat}, ${point.lng}`);
+  expect(provider).toHaveBeenCalledTimes(1);
+});
 it('falls back on provider errors and rejects unknown tools and extra identifiers', async () => {
   const s = await scenario();
   await s.pay();

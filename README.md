@@ -8,18 +8,18 @@ The API takes an order from placement through signed payment, restaurant prepara
 
 The city target is 50,000 orders a day. The time-critical step is matching a paid READY order with a nearby available rider while several workers and clients may be racing. Express and strict TypeScript handle HTTP, PostgreSQL and Prisma own business state, Redis GEO tracks fresh positions, and BullMQ runs dispatch and expiry. See [Architecture](ARCHITECTURE.md) for diagrams and [Walkthrough](docs/WALKTHROUGH.md) for a 20-minute demo.
 
-| Area    | Implementation and evidence                                                                                                   |
-| ------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| M1      | Argon2id, JWT, current identity, role and resource checks, Zod and consistent HTTP errors                                     |
-| M2      | Transactional state machine, history and customer-scoped idempotency                                                          |
-| M3      | Redis GEO, five-second GPS cadence and exact 60-second freshness cutoff                                                       |
-| M4      | Outbox, nearest eligible dispatch, 30-second reservations, acceptance and recovery                                            |
-| M5      | Customer SSE across processes, fresh snapshots and geographic ETA                                                             |
-| M6      | Raw-body HMAC verification, replay rejection and durable payment                                                              |
-| M7      | Groq tool selection and authorized local facts. Provider mocked in tests, fallback exercised over HTTP. Live key still needed |
-| G1      | PostgreSQL, Redis, queue, competing HTTP requests, lock waits, rollback and recovery tests                                    |
-| G2      | Real HTTP simulator with isolated persisted-state checks                                                                      |
-| Bonuses | Shared rate limits enabled. Route compatibility and demand-based radius individually opt-in                                   |
+| Area    | Implementation and evidence                                                                                             |
+| ------- | ----------------------------------------------------------------------------------------------------------------------- |
+| M1      | Argon2id, JWT, current identity, role and resource checks, Zod and consistent HTTP errors                               |
+| M2      | Transactional state machine, history and customer-scoped idempotency                                                    |
+| M3      | Redis GEO, five-second GPS cadence and exact 60-second freshness cutoff                                                 |
+| M4      | Outbox, nearest eligible dispatch, 30-second reservations, acceptance and recovery                                      |
+| M5      | Customer SSE across processes, fresh snapshots and geographic ETA                                                       |
+| M6      | Raw-body HMAC verification, replay rejection and durable payment                                                        |
+| M7      | Groq tool selection and authorized local facts. Live provider and local fallback verified through the support endpoint. |
+| G1      | PostgreSQL, Redis, queue, competing HTTP requests, lock waits, rollback and recovery tests                              |
+| G2      | Real HTTP simulator with isolated persisted-state checks                                                                |
+| Bonuses | Shared rate limits enabled. Route compatibility and demand-based radius individually opt-in                             |
 
 ### HTTP entry points
 
@@ -87,7 +87,7 @@ Example response before assignment with no provider key:
 }
 ```
 
-[Groq lists the default model for tool use](https://console.groq.com/docs/tool-use/overview). One bounded call receives only recognized English intent words. After verifying ownership the backend accepts up to five calls with empty arguments to `get_order_status`, `get_rider_location`, `get_order_eta`, `get_payment_status` and `get_delay_reason`. Backend templates render actual facts. Only validated provider selections yield `source: tool_call`. Missing credentials, timeouts, throttling, unsupported calls or malformed output use the local fallback. To check live integration, supply a private key, restart and inspect `source` and `tools` on the same request. Never paste credentials into Swagger examples.
+[Groq lists the default model for tool use](https://console.groq.com/docs/tool-use/overview). One bounded call receives only recognized English intent words. After verifying ownership the backend accepts up to five calls with empty arguments to `get_order_status`, `get_rider_location`, `get_order_eta`, `get_payment_status` and `get_delay_reason`. The response lists every executed tool, including status, ETA and any requested fact added by the backend. Backend templates render actual facts. Only validated provider selections yield `source: tool_call`. Missing credentials, timeouts, throttling, unsupported calls or malformed output use the local fallback. To check live integration, supply a private key, restart and inspect `source` and `tools` on the same request. Never paste credentials into Swagger examples.
 
 Admin results include page-local `counts` and `orders`, newest first, up to 100 per page. Delay codes describe current observations and heuristic thresholds. Unpaid and unconfirmed orders show their pending stage. Preparation exceeding 15 minutes after acceptance is flagged. Unassigned READY orders await a rider, with RIDER_UNAVAILABLE after at least one minute without a live offer. Missing fresh GPS on an active assignment indicates RIDER_OFFLINE, while a failed location read yields UNKNOWN. Pickup over ten minutes after assignment and delivery with elapsed time since pickup plus ETA above 30 minutes are flagged. ON_TIME means no current delay signal, including completed delivery. Cancellation gives UNKNOWN. No cause such as weather or traffic is inferred.
 
@@ -730,7 +730,7 @@ Production environment checklist (also see [.env.example](.env.example)):
 - Set `NODE_ENV=production` and accept platform `PORT` (default 3000). Keep `ENABLE_EVAL_ENDPOINTS=false` except during isolated synthetic evaluation. Anyone reaching that enabled route can mint identities.
 - Supply `DATABASE_URL` for a named PostgreSQL database with `sslmode=verify-full` and `REDIS_URL` using `rediss://` with credentials. Percent-encode special characters. Use a direct database endpoint with migration privileges for deployment and a restricted runtime identity when possible. Compose password fields and `TEST_*` variables are local only.
 - Generate a private `JWT_SECRET` from 32 random bytes encoded in hex. Set a separate `PAYMENT_WEBHOOK_SECRET` shared with the payment sender. Defaults are `JWT_EXPIRES_IN=24h` and `PAYMENT_WEBHOOK_TOLERANCE_SECONDS=300`.
-- Provide `GROQ_API_KEY` for live tool selection. Defaults are `GROQ_MODEL=llama-3.3-70b-versatile` and `GROQ_TIMEOUT_MS=4000`.
+- Provide `GROQ_API_KEY` for live tool selection. Defaults are `GROQ_MODEL=openai/gpt-oss-20b` and `GROQ_TIMEOUT_MS=4000`.
 - Estimates default to `ETA_SPEED_KMH=24`, `ETA_ROAD_FACTOR=1.3`, `ETA_PICKUP_MINUTES=3` and `ETA_PREP_MINUTES=15`.
 - Optional dispatch defaults are `DISPATCH_PREFIX=tomato`, `DISPATCH_CONCURRENCY=4`, `DISPATCH_BATCH=10`, `DISPATCH_POLL_MS=1000`, `DISPATCH_LEASE_MS=30000`, `DISPATCH_ATTEMPTS=4`, `DISPATCH_BACKOFF_MS=1000`, `DISPATCH_RADIUS_METRES=5000`, `DISPATCH_BATCHING=false` and `DISPATCH_SURGE=false`. Match settings on replicas and isolate environments.
 - `AUTH_LIMIT_PER_MINUTE=20` is shared by login and registration per IP. `SUPPORT_LIMIT_PER_MINUTE=30` applies per customer. Redis fixed windows return 429 and Retry-After seconds. They fail open during Redis outages. Keep `TRUST_PROXY_HOPS=0` unless all ingress follows a known fixed chain with sanitized forwarded headers and direct access blocked. Set it to that verified hop count. Configure an edge limit as additional protection.
@@ -872,4 +872,5 @@ tsconfig.build.json          Application-only build
 - Codex added tests for the 60-second cutoff, independent cleanup clients, capacity filtering and search expansion. It implemented the Redis presence checks, bounded cleanup and internal candidate selection, and extended the compiled smoke test. That stage left dispatch and reservations for later.
 - Codex wrote failing dispatch tests before adding the BullMQ queue, PostgreSQL relay, worker and operator replay command. It extended the compiled smoke test and documented recovery. Tests exercise local services and injected failures. No production load test or real offer creation was performed.
 - Codex wrote failing checks for the offers API and dispatch settings, implemented transactional reservations, expiry and reassignment, and added real queue, contention, rollback and recovery tests. That stage used an assignment fixture in the compiled smoke test.
-- Codex implemented acceptance, SSE, ETA, support, operational views, deployment files, simulator and optional dispatch policies. It updated the smoke test to use the real acceptance endpoint, ran local load tests and prepared the walkthrough. Provider tests use mocks and local fallback. No live Groq key or public deployment was available.
+- Codex implemented acceptance, SSE, ETA, support, operational views, deployment files, simulator and optional dispatch policies. It updated the smoke test to use the real acceptance endpoint, ran local load tests and prepared the walkthrough. Automated tests use mocks and local fallback.
+- Codex verified live Groq selection against a paid order with an assigned rider and fresh GPS, switched the default to an available model and added a location regression test. Public deployment remains unverified.

@@ -6,7 +6,8 @@ import type { FactReader, Facts } from '../tracking/facts.js';
 
 const tools = {
   get_order_status: 'Check current status, assignment and pickup',
-  get_rider_location: 'Locate the assigned rider when online',
+  get_rider_location:
+    'Answer where the order is using the latest rider location',
   get_order_eta: 'Check estimated arrival time',
   get_payment_status: 'Check if payment succeeded',
   get_delay_reason: 'Check the observed delay category',
@@ -42,7 +43,7 @@ const response = z.object({
 // Only a vocabulary of public intent words can leave the process. No user
 // identifiers, credentials, addresses, coordinates or tool arguments are sent.
 const vocabulary = new Set(
-  'where is my order when will it arrive late why delayed delay picked up pickup paid has payment succeeded assigned rider current status eta location how long delivery ready restaurant food track time delivered'.split(
+  'where is my order when will it arrive late why delayed delay picked up pickup paid has payment succeeded assigned rider current status eta location how long estimated delivery ready restaurant food track time delivered'.split(
     ' ',
   ),
 );
@@ -80,7 +81,8 @@ async function selectTools(
           {
             role: 'system',
             content:
-              'Call the most relevant tools for this customer question. The order is already authorized. Use empty objects as arguments.',
+              'Select the most relevant function for the customer question. The order is already authorized. Always pass {} with no arguments. ' +
+              'Use get_rider_location for whereabouts, get_delay_reason for lateness, get_order_eta for arrival time, get_payment_status for payment, and get_order_status for pickup, assignment or status.',
           },
           { role: 'user', content: safeQuestion(question) },
         ],
@@ -112,7 +114,7 @@ async function selectTools(
   ];
 }
 
-function fallback(question: string): Tool[] {
+function requestedTools(question: string): Tool[] {
   if (/late|delay|why/.test(question)) return ['get_delay_reason'];
   if (/arrive|eta|when|long|time/.test(question)) return ['get_order_eta'];
   if (/payment|paid/.test(question)) return ['get_payment_status'];
@@ -198,9 +200,15 @@ export function ask(
     const bound = bindTools(
       config.GROQ_API_KEY ? load : () => Promise.resolve(authorized),
     );
-    const selected = calls ?? fallback(safeQuestion(question));
+    // Include the requested fact even when the provider only selects status.
+    const required = requestedTools(safeQuestion(question));
     const names = [
-      ...new Set<Tool>([...selected, 'get_order_status', 'get_order_eta']),
+      ...new Set<Tool>([
+        ...(calls ?? []),
+        ...required,
+        'get_order_status',
+        'get_order_eta',
+      ]),
     ];
     const answer = (await Promise.all(names.map((name) => bound[name]()))).join(
       ' ',
