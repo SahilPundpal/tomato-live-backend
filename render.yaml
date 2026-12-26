@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: tomato-live-backend
+    runtime: docker
+    plan: starter
+    healthCheckPath: /ready
+    preDeployCommand: npm run db:production:deploy
+    autoDeployTrigger: off
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ENABLE_EVAL_ENDPOINTS
+        value: 'false'
